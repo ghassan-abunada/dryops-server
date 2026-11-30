@@ -1,4 +1,4 @@
-// Testing intake (intakeTesting.js): city code, "(CTY - TST)" name candidates,
+// Testing intake (intakeTesting.js): city code, "(CTY-TST)" name candidates,
 // lead type, owners and note lines for hand-keyed Testing jobs. Run: npm test
 const test = require('node:test');
 const assert = require('node:assert');
@@ -33,12 +33,12 @@ test('city code: address city → linked job suffix → location city_abbr', () 
   assert.deepStrictEqual(testingAbbrFor({}), { abbr: null, from: null });
 });
 
-test('name candidates follow the automation: "(DAL - TST)", then 2…9; Abatements → ABT', () => {
+test('name candidates follow the automation: "(DAL-TST)", then 2…9; Abatements → ABT', () => {
   const c = testingNameCandidates('Jane Doe', 'DAL');
-  assert.strictEqual(c[0], 'Jane Doe (DAL - TST)');
-  assert.strictEqual(c[1], 'Jane Doe (DAL - TST) 2');
+  assert.strictEqual(c[0], 'Jane Doe (DAL-TST)');
+  assert.strictEqual(c[1], 'Jane Doe (DAL-TST) 2');
   assert.strictEqual(c.length, 9);
-  assert.strictEqual(testingNameCandidates('Jane Doe', 'HOU', 'Abatements')[0], 'Jane Doe (HOU - ABT)');
+  assert.strictEqual(testingNameCandidates('Jane Doe', 'HOU', 'Abatements')[0], 'Jane Doe (HOU-ABT)');
 });
 
 test('lead type: requested wins, then the source, internal → Internal Referral, Google, else External Referral', () => {

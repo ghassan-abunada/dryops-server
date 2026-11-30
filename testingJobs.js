@@ -12,7 +12,7 @@
 //     office files them (state from the source job's address, else its
 //     JN location)
 //   * primary + related contact = the source job's primary contact
-//   * name = source job's name minus its "(…)" suffix + " (CTY - TST)", where
+//   * name = source job's name minus its "(…)" suffix + " (CTY-TST)", where
 //     CTY is the city code in the source job's own suffix: "(AFF - DAL - MIT)"
 //     → DAL, "(POR-MIT)" → POR, "(24 - DAL - MIT)" → DAL, "(SAN MIT)" → SAN.
 //     A job with no suffix borrows the code its location's other jobs use
@@ -22,7 +22,8 @@
 //     market's regulars (DEFAULT_OWNER_RULES): Dominick Garcia for Dallas, Will
 //     LeBrun for San Antonio / American Water Damage, Robert Martinez + Hershal
 //     Johnson for Colorado, Derek Lewis for Arizona, Jack Repokis for Detroit,
-//     Ian Nelson for Oregon, Marwinjay Villegas for Hawaii — matched on the
+//     Ian Nelson for Oregon, Marwinjay Villegas for Hawaii, Anthony Martinez
+//     for California, Dylan O'Leary for Massachusetts — matched on the
 //     city code, the source job's state, or the source location's name. Never
 //     Joe Brooks. Override with TESTING_JOB_OWNERS* env vars.
 //   * lead source = the JN source named after the referring company (the
@@ -59,6 +60,8 @@ const USERS = {
   jackRepokis: 'bf0681a1912e433b82633d65713ba761',
   ianNelson: 'mdoskyboq36n1tgki57ci2j',
   marwinjayVillegas: 'mdoslzhmf2qjyr7m6oyx9qx',
+  anthonyMartinez: '482a8ab6d5c04eb8a50b02bda502c73a',  // martinez@abatetest.com — not Robert (Colorado)
+  dylanOLeary: 'fc352291213744ad9c64f1dcc9259fa5',
 };
 // Who gets added where. Owner's rules (2026-10-20), checked against the last
 // six months of hand-made Testing jobs: a market's regulars are on 60–100% of
@@ -66,7 +69,8 @@ const USERS = {
 // city code in the source job's suffix, the source job's state, or words in
 // the source JN location's name. Env TESTING_JOB_OWNERS_<KEY> (comma-separated
 // JN user ids; empty = nobody) replaces one rule's owners; TESTING_JOB_OWNERS
-// replaces "always".
+// replaces "always". California + Massachusetts added 2026-11-30 at the ATS
+// office's request (Anthony Martinez and Dylan O'Leary are those states' techs).
 const rx = (re) => (loc) => re.test(String(loc || ''));
 const DEFAULT_OWNER_RULES = [
   { key: 'always', owners: [USERS.saleahCrawford, USERS.jalisaHillATS], match: () => true },
@@ -77,6 +81,8 @@ const DEFAULT_OWNER_RULES = [
   { key: 'detroit', owners: [USERS.jackRepokis], codes: ['DET'], states: ['MI'], location: rx(/\bdetroit\b|\bmichigan\b/i) },
   { key: 'oregon', owners: [USERS.ianNelson], codes: ['POR', 'SLE', 'PDX'], states: ['OR'], location: rx(/\boregon\b|\bportland\b|\bsalem\b/i) },
   { key: 'hawaii', owners: [USERS.marwinjayVillegas], states: ['HI'], location: rx(/\bhawaii\b|\boahu\b|\bmaui\b|\bhonolulu\b/i) },
+  { key: 'california', owners: [USERS.anthonyMartinez], codes: ['CA'], states: ['CA'], location: rx(/\bcalifornia\b|\blos angeles\b|\bsan diego\b|\bsan jose\b/i) },
+  { key: 'massachusetts', owners: [USERS.dylanOLeary], codes: ['BOS'], states: ['MA'], location: rx(/\bmassachusetts\b|\bboston\b/i) },
 ];
 // JobNimbus locations the Testing jobs are filed under (account/settings →
 // locations, verified 2026-10-20: 6,844 Testing jobs on 198; 1,405 AZ + 361 HI
@@ -100,8 +106,19 @@ const STATE_CODES = {
   'west virginia': 'WV', wisconsin: 'WI', wyoming: 'WY', 'district of columbia': 'DC',
 };
 const TESTING_RECORD_TYPE = 'Testing';
-const TYPE_CODE_RE = /^(MIT|CON|REB|STR|TST|ABT|RCN|PO)$/i;
-const TRAILING_PAREN_RE = /\(([^()]*)\)\s*$/;
+// The job-type word in a suffix. MOLD / FIRE / ASB are loss types the offices
+// write in the same slot ("(ATL - A1 - MOLD)") — never a city code.
+const TYPE_CODE_RE = /^(MIT|CON|REB|STR|TST|ABT|RCN|PO|MOLD|MLD|FIRE|ASB)$/i;
+// The suffix group at the end of a name. The closing ")" is optional: offices
+// leave it off now and then ("Geraldine Melton ( PHl - MIT").
+const TRAILING_PAREN_RE = /\(([^()]*)\)?\s*$/;
+// JobNimbus's own duplicate counter after the suffix: "Clara Clon (DET-MIT) (1)".
+const TRAILING_COUNTER_RE = /\s*\(\s*\d+\s*\)\s*$/;
+const stripCounters = (name) => {
+  let s = String(name || '');
+  while (TRAILING_COUNTER_RE.test(s)) s = s.replace(TRAILING_COUNTER_RE, '');
+  return s;
+};
 const DUP_NAME_RE = /duplicate|already exists|already in use/i;
 const CITY_ABBR_OVERRIDES = {
   'san antonio': 'SAN', 'fort worth': 'FTW', 'oklahoma city': 'OKC', 'kansas city': 'KC', 'salt lake city': 'SLC',
@@ -114,9 +131,12 @@ const envList = (name) => uniq(String(process.env[name] || '').split(',').map((s
 
 // "(AFF - DAL - MIT)" → DAL; "(POR-MIT)" → POR; "(24 - DAL - MIT)" → DAL;
 // "(FTW - CON)" → FTW; "(AFF - DAL)" (a contact-style suffix) → DAL; no
-// suffix / no 2–4 letter code → null.
+// suffix / no 2–4 letter code → null. The city is the last 2–4 letter token
+// that is not a type word, so a company code after it is skipped:
+// "(ATL - A1 - MIT)" → ATL, "(A1 - ATL #2 - MIT)" → ATL, "(5STR-MIT)" → null.
+// A trailing "(1)" counter and a missing ")" are read through.
 function cityAbbrFromJobName(name) {
-  const m = TRAILING_PAREN_RE.exec(String(name || ''));
+  const m = TRAILING_PAREN_RE.exec(stripCounters(name));
   if (!m) return null;
   // Split on dashes, or on spaces for the odd "(SAN MIT)" — but a space-only
   // suffix without a type code ("(24 Hour)") is not a city code.
@@ -125,8 +145,10 @@ function cityAbbrFromJobName(name) {
   const hadType = tokens.length > 1 && TYPE_CODE_RE.test(tokens[tokens.length - 1]);
   if (hadType) tokens.pop();
   else if (tokens.length > 1 && !/[-–—]/.test(m[1])) return null;
-  const code = tokens[tokens.length - 1];
-  return /^[A-Z]{2,4}$/.test(code) && !TYPE_CODE_RE.test(code) ? code : null;
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    if (/^[A-Z]{2,4}$/.test(tokens[i]) && !TYPE_CODE_RE.test(tokens[i])) return tokens[i];
+  }
+  return null;
 }
 function cityAbbrForCity(city) {
   const c = clean(city).toLowerCase();
@@ -135,21 +157,27 @@ function cityAbbrForCity(city) {
   const letters = c.replace(/[^a-z]/g, '');
   return letters ? letters.slice(0, 3).toUpperCase() : null;
 }
-// "Jeremy Eihausen (AFF - DAL - MIT)" → "Jeremy Eihausen"
+// "Jeremy Eihausen (AFF - DAL - MIT)" → "Jeremy Eihausen"; also
+// "Clara Clon (DET-MIT) (1)" → "Clara Clon", "G Melton ( PHl - MIT" → "G Melton".
 function baseNameOf(jobName) {
-  return clean(String(jobName || '').replace(TRAILING_PAREN_RE, ''));
+  return clean(stripCounters(stripCounters(jobName).replace(TRAILING_PAREN_RE, '')));
 }
 // Most common non-null city code in a list (sibling jobs at the same JN
 // location: "Joe Walker (OAH-MIT) | Dane Hina (OAH-MIT) | Curtis Martin" → OAH).
-function mostCommonAbbr(codes) {
+// `min` = how many jobs must carry the winner: one stray sibling is not a
+// convention ("Alicia Bock" took BRI from a single neighbour; the office
+// files that location under DEN).
+function mostCommonAbbr(codes, min = 1) {
   const counts = new Map();
   for (const c of codes || []) if (c) counts.set(c, (counts.get(c) || 0) + 1);
   let best = null, n = 0;
   for (const [k, v] of counts) if (v > n) { best = k; n = v; }
-  return best;
+  return n >= min ? best : null;
 }
 function testingJobName(base, abbr, n = 1) {
-  return `${base} (${abbr} - TST)${n > 1 ? ` ${n}` : ''}`;
+  // No spaces: the ATS office writes "(DAL-TST)" and was renaming every
+  // "(DAL - TST)" the automation made (owner 2026-11-30).
+  return `${base} (${abbr}-TST)${n > 1 ? ` ${n}` : ''}`;
 }
 function ruleMatches(rule, { abbr, locationName, state }) {
   if (rule.match && rule.match({ abbr, locationName, state })) return true;
@@ -194,8 +222,11 @@ function isTestingWorkOrder(wo) {
 // without the city ("American Fire and Flood of Dallas" → "American Fire and
 // Flood"), sometimes with it. Exact (normalized) match on the location name,
 // then with " of <city>" / " - <x>" / "(…)" stripped; active sources first.
+// "&" and "and" are the same word ("Arkansas Water and Fire" → source
+// "Arkansas Water & Fire"). Last resort: the longest active source the
+// company name starts with ("5 Star Restoration of San Diego" → "5 Star").
 function normSourceName(s) {
-  return clean(s).toLowerCase().replace(/[.,]/g, '').replace(/\b(llc|inc|l\.?l\.?c\.?)\b/g, '').replace(/\s+/g, ' ').trim();
+  return clean(s).toLowerCase().replace(/\s*&\s*/g, ' and ').replace(/[.,]/g, '').replace(/\b(llc|inc|l\.?l\.?c\.?)\b/g, '').replace(/\s+/g, ' ').trim();
 }
 function pickLeadSource(sources, locationName) {
   const name = clean(locationName);
@@ -216,6 +247,14 @@ function pickLeadSource(sources, locationName) {
       if (hit) return { id: Number(hit.id), name: hit.name };
     }
   }
+  const full = normSourceName(name);
+  let best = null;
+  for (const s of sources) {
+    const n = normSourceName(s.name);
+    if (s.active === false || n.length < 5 || !full.startsWith(n + ' ')) continue;
+    if (!best || n.length > best.n.length) best = { n, s };
+  }
+  if (best) return { id: Number(best.s.id), name: best.s.name };
   return null;
 }
 function ownerRulesFromEnv() {
@@ -318,8 +357,8 @@ function mountTestingJobs(app, deps) {
     let abbrFrom = 'job name';
     if (!abbr && srcLoc) {
       // no suffix on this job → the code its location's other jobs use
-      const sibs = await jnSearch('jobs', [{ term: { 'location.id': srcLoc.id } }], 'name', 20).catch(() => []);
-      abbr = mostCommonAbbr(sibs.map((j) => cityAbbrFromJobName(j.name)));
+      const sibs = await jnSearch('jobs', [{ term: { 'location.id': srcLoc.id } }], 'name', 50).catch(() => []);
+      abbr = mostCommonAbbr(sibs.map((j) => cityAbbrFromJobName(j.name)), 2);
       abbrFrom = 'sibling jobs';
       if (!abbr) {
         const rows = await sbGet(`locations?jn_location_id=eq.${srcLoc.id}&select=city_abbr&limit=1`).catch(() => null);

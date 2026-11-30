@@ -2,7 +2,7 @@
 // ── Testing intake: the pure pieces ──────────────────────────────────────────
 // Hand-keyed Testing / Abatements jobs (New Job form at a testing location, or
 // a lead-source link submission) reuse the work-order automation's rules
-// (testingJobs.js): "(CTY - TST)" names, regional owners, city codes. This
+// (testingJobs.js): "(CTY-TST)" names, regional owners, city codes. This
 // file holds what intake.js needs from those rules in testable form.
 //   * city code: the address city (overrides + first three letters) → the code
 //     in a linked job's own suffix → the DryOps location's city_abbr
@@ -49,7 +49,7 @@ function formatTestTypes(types) {
   return normalizeTestTypes(types).join(' + ');
 }
 
-// City code for the "(CTY - TST)" suffix. Returns { abbr, from } or { abbr: null }.
+// City code for the "(CTY-TST)" suffix. Returns { abbr, from } or { abbr: null }.
 function testingAbbrFor({ city, linkedJobName, locationCityAbbr }) {
   const fromCity = cityAbbrForCity(city);
   if (fromCity) return { abbr: fromCity, from: 'city' };
@@ -61,13 +61,13 @@ function testingAbbrFor({ city, linkedJobName, locationCityAbbr }) {
 }
 
 // Name candidates in the dup-retry order intake.js's pickFreeName walks:
-// "Jane Doe (DAL - TST)", "Jane Doe (DAL - TST) 2", … 9. Abatements → ABT.
+// "Jane Doe (DAL-TST)", "Jane Doe (DAL-TST) 2", … 9. Abatements → ABT.
 function testingNameCandidates(base, abbr, recordType = 'Testing') {
   const b = clean(base);
   const code = TESTING_TYPE_CODE[recordType] || 'TST';
   const out = [];
   for (let n = 1; n <= 9; n++) {
-    const name = code === 'TST' ? testingJobName(b, abbr, n) : `${b} (${abbr} - ${code})${n > 1 ? ` ${n}` : ''}`;
+    const name = code === 'TST' ? testingJobName(b, abbr, n) : `${b} (${abbr}-${code})${n > 1 ? ` ${n}` : ''}`;
     out.push(name);
   }
   return out;

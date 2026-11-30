@@ -105,7 +105,7 @@ test('POST /lead/:token/submit → submission row → intake job → JN photos �
   const uploads = [];
   const jnUploadFile = async (jobJnId, filename, buf) => { uploads.push({ jobJnId, filename, bytes: buf.length }); return `file-${uploads.length}`; };
   let intakeCall = null;
-  const createIntakeJob = async (body, actor, opts) => { intakeCall = { body, actor, opts }; return { ok: true, job: { id: 'job-1', jn_id: 'jn-1', name: 'Jane Q Doe (DAL - TST)' }, warnings: [] }; };
+  const createIntakeJob = async (body, actor, opts) => { intakeCall = { body, actor, opts }; return { ok: true, job: { id: 'job-1', jn_id: 'jn-1', name: 'Jane Q Doe (DAL-TST)' }, warnings: [] }; };
   const origFetch = global.fetch;
   global.fetch = async () => ({ ok: true, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer });
   try {
@@ -126,7 +126,7 @@ test('POST /lead/:token/submit → submission row → intake job → JN photos �
     await app.routes['POST /lead/:token/submit']({ params: { token: TOKEN }, body: GOOD, headers: {} }, res);
     assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body));
     assert.strictEqual(res.body.ok, true);
-    assert.deepStrictEqual(res.body.job, { id: 'job-1', jn_id: 'jn-1', name: 'Jane Q Doe (DAL - TST)' });
+    assert.deepStrictEqual(res.body.job, { id: 'job-1', jn_id: 'jn-1', name: 'Jane Q Doe (DAL-TST)' });
     assert.strictEqual(intakeCall.body.record_type, 'Testing');
     assert.strictEqual(intakeCall.body.client_request_id, GOOD.client_request_id);
     assert.strictEqual(intakeCall.opts.system, true);

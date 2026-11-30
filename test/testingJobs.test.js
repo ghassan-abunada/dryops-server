@@ -22,19 +22,34 @@ test('cityAbbrFromJobName reads the city code out of the job suffix', () => {
   assert.strictEqual(cityAbbrFromJobName('Weird (SunRun)'), null);
   assert.strictEqual(cityAbbrFromJobName(''), null);
   assert.strictEqual(cityAbbrFromJobName(null), null);
+  // real names from the 2026-11 log
+  assert.strictEqual(cityAbbrFromJobName('Clara Clon (DET-MIT) (1)'), 'DET', 'JobNimbus duplicate counter');
+  assert.strictEqual(cityAbbrFromJobName('Geraldine Melton ( PHl - MIT'), 'PHL', 'missing closing paren');
+  assert.strictEqual(cityAbbrFromJobName('Someone (ATL - A1 - MIT)'), 'ATL', 'company code after the city');
+  assert.strictEqual(cityAbbrFromJobName('Someone (ATL - A1 - MOLD)'), 'ATL', 'MOLD is a type word');
+  assert.strictEqual(cityAbbrFromJobName('Someone (A1 - ATL #2 - MIT)'), 'ATL');
+  assert.strictEqual(cityAbbrFromJobName('Latanya Jeffers (A1 DC Mit)'), 'DC');
+  assert.strictEqual(cityAbbrFromJobName('Brady Russon(UWF)'), 'UWF');
+  assert.strictEqual(cityAbbrFromJobName('Someone (5STR-MIT)'), null);
+  assert.strictEqual(cityAbbrFromJobName('Someone (MOLD)'), null);
 });
 
 test('mostCommonAbbr picks the majority code, ignoring nulls', () => {
   assert.strictEqual(mostCommonAbbr(['OAH', null, 'OAH', 'HON', null]), 'OAH');
   assert.strictEqual(mostCommonAbbr([null, null]), null);
   assert.strictEqual(mostCommonAbbr([]), null);
+  assert.strictEqual(mostCommonAbbr(['BRI', null, null], 2), null, 'one stray sibling is not a convention');
+  assert.strictEqual(mostCommonAbbr(['OAH', 'OAH', 'HON'], 2), 'OAH');
 });
 
-test('baseNameOf + testingJobName build "(CTY - TST)" names', () => {
+test('baseNameOf + testingJobName build "(CTY-TST)" names', () => {
   assert.strictEqual(baseNameOf('Jeremy Eihausen (AFF - DAL - MIT)'), 'Jeremy Eihausen');
   assert.strictEqual(baseNameOf('Josh  Gawlista (POR-MIT)'), 'Josh Gawlista');
-  assert.strictEqual(testingJobName('Jeremy Eihausen', 'DAL'), 'Jeremy Eihausen (DAL - TST)');
-  assert.strictEqual(testingJobName('Jeremy Eihausen', 'DAL', 2), 'Jeremy Eihausen (DAL - TST) 2');
+  assert.strictEqual(baseNameOf('Clara Clon (DET-MIT) (1)'), 'Clara Clon');
+  assert.strictEqual(baseNameOf('Geraldine Melton ( PHl - MIT'), 'Geraldine Melton');
+  assert.strictEqual(baseNameOf('Pat Smith (Jim) (DAL - MIT)'), 'Pat Smith (Jim)');
+  assert.strictEqual(testingJobName('Jeremy Eihausen', 'DAL'), 'Jeremy Eihausen (DAL-TST)');
+  assert.strictEqual(testingJobName('Jeremy Eihausen', 'DAL', 2), 'Jeremy Eihausen (DAL-TST) 2');
 });
 
 test('owners: Saleah + Jalisa everywhere, plus each market\'s regulars — never Joe Brooks', () => {
@@ -51,6 +66,10 @@ test('owners: Saleah + Jalisa everywhere, plus each market\'s regulars — never
     [{ abbr: 'AWD', state: 'TX', locationName: 'American Water Damage' }, [...base, USERS.willLeBrun], ['san_antonio']],
     [{ abbr: 'DEN', state: 'CO', locationName: 'Colorado Water and Fire' }, [...base, USERS.robertMartinez, USERS.hershalJohnson], ['colorado']],
     [{ abbr: 'COS', state: 'CO' }, [...base, USERS.robertMartinez, USERS.hershalJohnson], ['colorado']],
+    [{ abbr: 'CA', state: 'CA', locationName: '5 Star Restoration of San Diego' }, [...base, USERS.anthonyMartinez], ['california']],
+    [{ abbr: 'LA', state: 'CA', locationName: '1st Choice Restoration of Los Angeles' }, [...base, USERS.anthonyMartinez], ['california']],
+    [{ abbr: 'BOS', state: 'MA', locationName: 'Patriot Restoration of Boston' }, [...base, USERS.dylanOLeary], ['massachusetts']],
+    [{ abbr: 'LA', state: 'LA', locationName: 'Some Co of Baton Rouge' }, base, []],
     [{ abbr: null, state: 'Colorado' }, [...base, USERS.robertMartinez, USERS.hershalJohnson], ['colorado']],
     [{ abbr: 'RWD', state: 'AZ', locationName: 'Rhino Water & Damage of Arizona' }, [...base, USERS.derekLewisWTE], ['arizona']],
     [{ abbr: 'PHX', state: 'Arizona' }, [...base, USERS.derekLewisWTE], ['arizona']],
@@ -63,7 +82,7 @@ test('owners: Saleah + Jalisa everywhere, plus each market\'s regulars — never
     [{ abbr: 'MAU', state: 'Hawaii' }, [...base, USERS.marwinjayVillegas], ['hawaii']],
     [{ abbr: null, state: null, locationName: 'Right-Now Restoration of Hawaii' }, [...base, USERS.marwinjayVillegas], ['hawaii']],
     [{ abbr: 'UWF', state: 'UT', locationName: 'Utah Water & Fire' }, base, []],
-    [{ abbr: 'CA', state: 'CA', locationName: 'A1 Restoration' }, base, []],
+    [{ abbr: 'CA', state: 'CA', locationName: 'A1 Restoration' }, [...base, USERS.anthonyMartinez], ['california']],
     [{ abbr: 'FTW', state: 'TX', locationName: 'Gurr Brothers Construction of Texas (Dallas)' }, [...base, USERS.dominickGarcia], ['dallas']],
   ];
   for (const [ctx, want, rules] of cases) {
@@ -102,6 +121,14 @@ test('pickLeadSource matches the referring company name', () => {
   assert.deepStrictEqual(pickLeadSource(sources, 'Boise River Restoration'), { id: 782, name: 'Boise River Restoration' });
   assert.deepStrictEqual(pickLeadSource(sources, 'Rhino Water Damage of Omaha'), { id: 2, name: 'Rhino Water Damage of Omaha' });
   assert.strictEqual(pickLeadSource(sources, 'Unknown Co of Nowhere'), null);
+  // "&" vs "and", and a company whose markets share one source
+  const more = [...sources, { id: 431, name: 'Arkansas Water & Fire' }, { id: 416, name: 'Indiana Water & Fire' }, { id: 162, name: '5 Star' }, { id: 880, name: '5 star restoration of Denver' }];
+  assert.deepStrictEqual(pickLeadSource(more, 'Arkansas Water and Fire'), { id: 431, name: 'Arkansas Water & Fire' });
+  assert.deepStrictEqual(pickLeadSource(more, 'Arkansas Water and Fire of Little Rock'), { id: 431, name: 'Arkansas Water & Fire' });
+  assert.deepStrictEqual(pickLeadSource(more, 'Indiana Water and Fire'), { id: 416, name: 'Indiana Water & Fire' });
+  assert.deepStrictEqual(pickLeadSource(more, '5 Star Restoration of San Diego'), { id: 162, name: '5 Star' });
+  assert.deepStrictEqual(pickLeadSource(more, '5 Star Restoration of Denver'), { id: 880, name: '5 star restoration of Denver' });
+  assert.strictEqual(pickLeadSource(more, 'Unknown Co of Nowhere'), null);
   assert.strictEqual(pickLeadSource(sources, ''), null);
 });
 
@@ -194,7 +221,7 @@ test('createTestingJob builds the Testing job the way the office does by hand', 
   const { api, calls } = fakeDeps();
   const out = await api.createTestingJob(WO);
   assert.strictEqual(out.ok, true);
-  assert.strictEqual(out.job.name, 'Jeremy Eihausen (DAL - TST)');
+  assert.strictEqual(out.job.name, 'Jeremy Eihausen (DAL-TST)');
   assert.strictEqual(out.job.jn_id, 'newjob123');
   assert.strictEqual(out.city_abbr, 'DAL');
   assert.deepStrictEqual(out.owners, [USERS.saleahCrawford, USERS.jalisaHillATS, USERS.dominickGarcia]);
@@ -229,7 +256,7 @@ test('createTestingJob builds the Testing job the way the office does by hand', 
   assert.deepStrictEqual(calls.notes[0].opts.mentions, ['@SaleahCrawford', '@JalisaHillATS', '@DominickGarcia']);
   assert.strictEqual(calls.notes[0].opts.jnLocationId, 198);
   assert.strictEqual(calls.notes[1].id, SRC_JOB.jnid);
-  assert.match(calls.notes[1].text, /Testing job created: Jeremy Eihausen \(DAL - TST\)/);
+  assert.match(calls.notes[1].text, /Testing job created: Jeremy Eihausen \(DAL-TST\)/);
   assert.strictEqual(calls.notes[1].opts.jnLocationId, 322);
   assert.strictEqual(calls.notes[1].opts.tag, '@GTA');
 });
@@ -239,8 +266,8 @@ test('a bare {jnid} body loads the work order; dryrun writes nothing', async () 
   const out = await api.createTestingJob({ jnid: WO.jnid }, { dryrun: true });
   assert.strictEqual(out.ok, true);
   assert.strictEqual(out.dryrun, true);
-  assert.strictEqual(out.job.name, 'Jeremy Eihausen (DAL - TST)');
-  assert.strictEqual(out.payload.name, 'Jeremy Eihausen (DAL - TST)');
+  assert.strictEqual(out.job.name, 'Jeremy Eihausen (DAL-TST)');
+  assert.strictEqual(out.payload.name, 'Jeremy Eihausen (DAL-TST)');
   assert.strictEqual(calls.posts.length, 0);
   assert.strictEqual(calls.notes.length, 0);
 });
@@ -251,11 +278,11 @@ test('non-testing work orders are skipped unless any=1', async () => {
   assert.match(out.skipped, /not a testing work order/);
   assert.strictEqual(calls.posts.length, 0);
   const forced = await api.createTestingJob({ ...WO, record_type_name: 'Contents / Pack Out', subcontractors: [] }, { any: true });
-  assert.strictEqual(forced.job.name, 'Jeremy Eihausen (DAL - TST)');
+  assert.strictEqual(forced.job.name, 'Jeremy Eihausen (DAL-TST)');
 });
 
 test('redelivery replays the job already created for that work order', async () => {
-  const { api, calls } = fakeDeps({ existingJobs: [{ jnid: 'old1', name: 'Jeremy Eihausen (DAL - TST)', external_id: 'testing-wo:' + WO.jnid }] });
+  const { api, calls } = fakeDeps({ existingJobs: [{ jnid: 'old1', name: 'Jeremy Eihausen (DAL-TST)', external_id: 'testing-wo:' + WO.jnid }] });
   const out = await api.createTestingJob(WO);
   assert.strictEqual(out.replay, true);
   assert.strictEqual(out.job.jn_id, 'old1');
@@ -275,12 +302,12 @@ test('a contact with a recent active Testing job gets no second one', async () =
   assert.strictEqual(out2.job.jn_id, 'newjob123');
 });
 
-test('taken names fall back to "(DAL - TST) 2"', async () => {
-  const { api, calls } = fakeDeps({ existingJobs: [{ jnid: 'x', name: 'Jeremy Eihausen (DAL - TST)', primary_id: 'someone-else' }] });
+test('taken names fall back to "(DAL-TST) 2"', async () => {
+  const { api, calls } = fakeDeps({ existingJobs: [{ jnid: 'x', name: 'Jeremy Eihausen (DAL-TST)', primary_id: 'someone-else' }] });
   const out = await api.createTestingJob(WO);
-  assert.strictEqual(out.job.name, 'Jeremy Eihausen (DAL - TST) 2');
+  assert.strictEqual(out.job.name, 'Jeremy Eihausen (DAL-TST) 2');
   assert.ok(out.warnings.includes('NAME_FALLBACK_USED'));
-  assert.strictEqual(calls.posts[0].name, 'Jeremy Eihausen (DAL - TST) 2');
+  assert.strictEqual(calls.posts[0].name, 'Jeremy Eihausen (DAL-TST) 2');
 });
 
 test('San Antonio source job adds Will LeBrun; no suffix falls back to the DryOps city_abbr', async () => {
@@ -295,7 +322,7 @@ test('San Antonio source job adds Will LeBrun; no suffix falls back to the DryOp
     },
   } });
   const out = await api.createTestingJob({ ...WO, location: { id: 260 } });
-  assert.strictEqual(out.job.name, 'Timothy Winters (SAN - TST)');
+  assert.strictEqual(out.job.name, 'Timothy Winters (SAN-TST)');
   assert.deepStrictEqual(out.owners, [USERS.saleahCrawford, USERS.jalisaHillATS, USERS.willLeBrun]);
 
   const noSuffix = { ...SRC_JOB, name: 'Plain Name' };
@@ -307,7 +334,7 @@ test('San Antonio source job adds Will LeBrun; no suffix falls back to the DryOp
     },
   } });
   const out2 = await api2.createTestingJob(WO);
-  assert.strictEqual(out2.job.name, 'Plain Name (DAL - TST)');
+  assert.strictEqual(out2.job.name, 'Plain Name (DAL-TST)');
   assert.ok(out2.warnings.includes('CITY_FROM_DRYOPS_LOCATION'));
 });
 
@@ -319,14 +346,14 @@ test('no suffix: sibling jobs at the same location decide the code, then the job
     sbGet: async () => [],
   } }).api;
   const out = await mk(['Curtis Martin', 'Joe Walker (OAH-MIT)', 'Dane Hina (OAH-MIT)', 'May Andresen (OAH MIT)'], noSuffix).createTestingJob(WO);
-  assert.strictEqual(out.job.name, 'Johnathan Bolton (OAH - TST)');
+  assert.strictEqual(out.job.name, 'Johnathan Bolton (OAH-TST)');
   assert.strictEqual(out.job.location_id, 30, 'state on the job → White Tail');
   assert.ok(out.warnings.includes('CITY_FROM_SIBLING_JOBS'));
   assert.deepStrictEqual(out.owner_rules, ['hawaii']);
   assert.ok(out.warnings.includes('NO_LEAD_SOURCE'), 'Right-Now Restoration has no JN source in the fake settings');
 
   const out2 = await mk(['Curtis Martin'], noSuffix).createTestingJob(WO);
-  assert.strictEqual(out2.job.name, 'Johnathan Bolton (EWA - TST)');
+  assert.strictEqual(out2.job.name, 'Johnathan Bolton (EWA-TST)');
   assert.ok(out2.warnings.includes('CITY_FROM_JOB_CITY'));
 
   await assert.rejects(() => mk([], { ...noSuffix, city: '' }).createTestingJob(WO), /cannot work out a city code/);
@@ -346,7 +373,7 @@ test('Arizona and Hawaii source jobs land on White Tail Environmental (30)', asy
     return { out, calls };
   };
   const az = await run({ name: 'Vince LoCascio (RWD-MIT)', state_text: 'AZ', city: 'Queen Creek', location: { id: 91 } });
-  assert.strictEqual(az.out.job.name, 'Vince LoCascio (RWD - TST)');
+  assert.strictEqual(az.out.job.name, 'Vince LoCascio (RWD-TST)');
   assert.strictEqual(az.out.state, 'AZ');
   assert.strictEqual(az.out.job.location_id, 30);
   assert.deepStrictEqual(az.out.payload.location, { id: 30 });
@@ -380,7 +407,7 @@ test('webhook route: token gate, skip reasons, and error status', async () => {
   assert.strictEqual((await run({ token: 'ok' }, null)).body.skipped, 'empty body');
   const ok = await run({ token: 'ok' }, { data: WO });
   assert.strictEqual(ok.code, 200);
-  assert.strictEqual(ok.body.job.name, 'Jeremy Eihausen (DAL - TST)');
+  assert.strictEqual(ok.body.job.name, 'Jeremy Eihausen (DAL-TST)');
   assert.strictEqual(calls.posts.length, 1);
   const bad = await run({ token: 'ok' }, { jnid: 'zzz', related: [], record_type_name: 'Mold Testing' });
   assert.strictEqual(bad.body.skipped, 'work order has no related job');
