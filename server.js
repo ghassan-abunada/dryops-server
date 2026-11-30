@@ -4931,7 +4931,8 @@ async function completeVisit({ visitId, pct, note, actor, source }) {
   // app may override — the UI shows an explicit warning).
   const spec = REPORT_KINDS[visit.task_type];
   const report = reportOf(visit);
-  if (spec && spec.requiredFromTechLink && p === 100 && source === 'tech_link' && !spec.isComplete(report)) {
+  // A visit with no job has nowhere to file a report: it completes with a tap.
+  if (spec && spec.requiredFromTechLink && p === 100 && source === 'tech_link' && !isJoblessVisit(visit) && !spec.isComplete(report)) {
     return { status: 409, body: { error: `Finish the ${spec.label} first`, code: 'REPORT_REQUIRED' } };
   }
   const cleanNote = String(note || '').trim().slice(0, 2000) || null;
@@ -4963,8 +4964,11 @@ async function completeVisit({ visitId, pct, note, actor, source }) {
   const noteText = visitNoteText(visit, p, actor.name, cleanNote)
     + (report ? '\n\n' + summarizeVisitReport(visit.task_type, report) : '')
     + (crewText ? '\n' + crewText : '');
-  const jn = await jnAddNote(visit.jn_id, noteText, await visitNoteContext(visit, actor.id));
-  const jnPatch = jn.ok ? { jn_note_id: jn.id, jn_note_error: null } : { jn_note_error: jn.error || 'JobNimbus note failed' };
+  // No job = no JobNimbus note to post: not a failure, and nothing to retry.
+  const jobless = isJoblessVisit(visit);
+  const jn = jobless ? { ok: true, skipped: 'no-job' } : await jnAddNote(visit.jn_id, noteText, await visitNoteContext(visit, actor.id));
+  const jnPatch = jobless ? { jn_note_error: null }
+    : jn.ok ? { jn_note_id: jn.id, jn_note_error: null } : { jn_note_error: jn.error || 'JobNimbus note failed' };
   await Promise.all([
     sbPatch('inspections', `id=eq.${encodeURIComponent(visitId)}`, jnPatch).catch(() => {}),
     update.id ? sbPatch('visit_updates', `id=eq.${encodeURIComponent(update.id)}`, jnPatch).catch(() => {}) : Promise.resolve(),
@@ -4978,8 +4982,12 @@ async function completeVisit({ visitId, pct, note, actor, source }) {
 
 // Re-post the JN note for the latest failed update.
 async function retryVisitJn(visitId) {
-  const visit = await loadVisit(visitId, `id,jn_id,task_type,test_types,status,location_id,${REPORT_COLUMNS.join(',')}`);
+  const visit = await loadVisit(visitId, `id,jn_id,job_id,task_type,test_types,status,location_id,${REPORT_COLUMNS.join(',')}`);
   if (!visit) return { status: 404, body: { error: 'Visit not found' } };
+  if (isJoblessVisit(visit)) {
+    await sbPatch('inspections', `id=eq.${encodeURIComponent(visitId)}`, { jn_note_error: null }).catch(() => {});
+    return { status: 200, body: { ok: true, jn: { ok: true, skipped: 'no-job' } } };
+  }
   const rows = await sbGet(`visit_updates?visit_id=eq.${encodeURIComponent(visitId)}&order=created_at.desc&limit=1&select=*`);
   const upd = rows && rows[0];
   if (!upd) return { status: 404, body: { error: 'Nothing to retry' } };
@@ -5286,6 +5294,9 @@ function visitFingerprint(v) {
 const VISIT_TASK_SELECT = 'id,jn_id,job_id,scheduled_date,scheduled_time,slot_start_min,slot_end_min,block_kind,crew_size,task_type,test_types,service_min,status,notes,' +
   'assigned_to_ids,jn_task_id,jn_task_error,jn_task_attempts,jn_task_dirty,updated_at,demo_report,monitor_report,inspection_report,jobs(name,client_name,location_id,jn_location_id)';
 
+/** A visit linked to no job at all (the app's "Schedule without a job"). */
+function isJoblessVisit(v) { return !!v && !v.jn_id && !v.job_id; }
+
 const visitSyncLocks = new Set();
 // The one entry point for routes, completeVisit and the sweep.
 async function syncVisitJnTask(visitId, { force = false, actorId = null } = {}) {
@@ -5314,6 +5325,15 @@ async function syncVisitJnTask(visitId, { force = false, actorId = null } = {}) 
     };
     if (settings && settings.jn_sync_enabled === false) { await clear(); return { ok: true, skipped: 'disabled' }; }
     if (v.status === 'cancelled' && !v.jn_task_id) { await clear(); return { ok: true, skipped: 'cancelled-unsynced' }; }
+    // A visit with no job (app: lib/schedule/noJob.ts, job_id AND jn_id null) has
+    // nothing to mirror in JobNimbus: a clean skip, never an error the sweep
+    // retries. One that HAD a job and lost it keeps no task either.
+    if (isJoblessVisit(v)) {
+      const old = v.jn_task_id && !String(v.jn_task_id).startsWith('dryrun') ? v.jn_task_id : null;
+      if (old && !JN_TASKS_DRYRUN) await jnSendJson('PUT', `tasks/${encodeURIComponent(old)}`, { is_active: false }).catch(() => {});
+      await clear(v.jn_task_id ? { jn_task_id: null } : {});
+      return { ok: true, skipped: 'no-job' };
+    }
     if (!v.jn_id) {
       await sbPatch('inspections', `id=eq.${encodeURIComponent(id)}`, { jn_task_error: 'Visit has no JobNimbus job id', jn_task_attempts: (v.jn_task_attempts || 0) + 1 }).catch(() => {});
       return { ok: false, error: 'Visit has no JobNimbus job id' };
