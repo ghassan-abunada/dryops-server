@@ -7,7 +7,7 @@
 //
 //   GET /board/:token              the page (boardPage.html)
 //   GET /board/:token/data         everything the page draws, as JSON
-//   GET /board/:token/photo/:jnid  one of today's JobNimbus photos, shrunk for the TV
+//   GET /board/:token/photo/:jnid  one of today's JobNimbus photos, shrunk for the TV (?l=1: the large copy)
 //   GET /board/:token/logo/:locId  a location's logo with its transparent margin trimmed
 //
 // Sources: stats = board_location_stats (the Executive dashboard's own function),
@@ -322,20 +322,28 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
 
   // ── Images: shrunk once, kept in memory ──
   const images = new Map();
+  let imageBytes = 0;
+  const IMAGE_BUDGET = 160 * 1024 * 1024;
   function keep(key, value) {
-    images.delete(key); images.set(key, value);
-    while (images.size > 400) images.delete(images.keys().next().value);
+    if (images.has(key)) imageBytes -= images.get(key).body.length;
+    images.delete(key); images.set(key, value); imageBytes += value.body.length;
+    while (imageBytes > IMAGE_BUDGET && images.size > 1) {
+      const oldest = images.keys().next().value;
+      imageBytes -= images.get(oldest).body.length; images.delete(oldest);
+    }
     return value;
   }
 
-  async function photo(link, jnid) {
-    const key = `p:${jnid}`;
+  // Grid tiles get a small copy; the one large photo on screen gets a copy sharp enough for a 4K panel.
+  async function photo(link, jnid, large) {
+    const key = `p:${jnid}:${large ? 'l' : 's'}`;
     if (images.has(key)) return images.get(key);
     const b = await base(link), ph = await photos(link, b, localClock(clock(), b.tz));
     if (!ph.ids.has(jnid)) return null;                    // only today's photos of this board
     const raw = await fetchBytes('jn', `files/${enc(jnid)}`);
     if (!raw) return null;
-    const body = await sharp(raw).rotate().resize({ width: 900, height: 900, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 72 }).toBuffer();
+    const side = large ? 2200 : 1000;
+    const body = await sharp(raw).rotate().resize({ width: side, height: side, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: large ? 80 : 72 }).toBuffer();
     return keep(key, { type: 'image/jpeg', body });
   }
 
@@ -348,7 +356,7 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
     if (!raw) return null;
     let img = sharp(raw);
     try { img = sharp(await img.trim().toBuffer()); } catch { img = sharp(raw); }      // nothing to trim is fine
-    const body = await img.resize({ height: 120, withoutEnlargement: true }).png().toBuffer();
+    const body = await img.resize({ height: 200, withoutEnlargement: true }).png().toBuffer();
     return keep(key, { type: 'image/png', body });
   }
 
@@ -372,7 +380,7 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
       res.set('Cache-Control', 'no-store').json(await data(link));
     }));
     const image = (load) => guard(async (req, res, link) => {
-      const img = await load(link, String(req.params.id));
+      const img = await load(link, String(req.params.id), req.query.l === '1');
       if (!img) return res.status(404).end();
       res.set('Cache-Control', 'private, max-age=86400').type(img.type).send(img.body);
     });

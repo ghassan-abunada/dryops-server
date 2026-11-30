@@ -54,17 +54,17 @@
 
   /* Header: screen title left, pager and clock right */
   .head { height: 72px; flex: none; display: flex; align-items: center; gap: 28px; }
-  .title { display: flex; align-items: baseline; gap: 18px; min-width: 0; margin-right: auto; }
+  .title { display: none; }   /* kept in the page for screen readers' sake only; the switcher names the screen */
   .title h1 { margin: 0; font-size: 46px; font-weight: 800; letter-spacing: -0.8px; white-space: nowrap; }
   .title p { margin: 0; font-size: 26px; font-weight: 700; color: var(--ink-3); white-space: nowrap; }
-  .pager { display: flex; align-items: center; gap: 4px; }
+  .pager { display: flex; align-items: center; gap: 4px; margin-right: auto; margin-left: -14px; }
   .tab {
     position: relative; font: 800 20px/1 var(--font); color: var(--ink-3);
     background: none; border: 0; border-radius: 8px; padding: 12px 14px 14px; cursor: pointer;
   }
   .tab[aria-selected="true"] { color: var(--ink); }
   .tab i { position: absolute; left: 14px; right: 14px; bottom: 4px; height: 4px; border-radius: 2px; background: var(--hairline); overflow: hidden; }
-  .tab i b { display: block; height: 100%; width: 0; background: var(--accent); }
+  .tab i b { display: block; height: 100%; width: 100%; background: var(--accent); transform: scaleX(0); transform-origin: left center; will-change: transform; }
   .tab[aria-selected="true"] i { background: var(--raised-2); }
   .pause { background: none; border: 0; color: var(--ink-3); font: 800 20px/1 var(--font); padding: 10px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 8px; }
   .pause svg { width: 18px; height: 18px; fill: currentColor; }
@@ -77,8 +77,36 @@
   .techs h3 small.open { color: var(--amber); }
   .empty { height: 100%; display: flex; align-items: center; justify-content: center; font-size: 30px; font-weight: 800; color: var(--ink-3); }
 
-  .screen { flex: 1 1 auto; min-height: 0; animation: arrive 320ms cubic-bezier(0.16, 1, 0.3, 1); }
-  @keyframes arrive { from { opacity: 0.4; transform: translateY(6px); } }
+  /* Screens are stacked so the one leaving and the one arriving can overlap for a moment. */
+  .screens { flex: 1 1 auto; min-height: 0; position: relative; }
+  .screen { position: absolute; inset: 0; --dir: 1; z-index: 1; background: var(--ground); will-change: transform, opacity; }
+  #screen-map { background: none; }
+  .screen.parked { z-index: 0; opacity: 0.01; pointer-events: none; }
+  .screen.gone { display: none; }
+  .screen.in { z-index: 2; }
+  .screen.fwd { --dir: 1; }
+  .screen.back { --dir: -1; }
+  .screen.out { animation: leave 340ms cubic-bezier(0.4, 0, 0.7, 0.2) both; will-change: transform, opacity; }
+  .screen.in { animation: arrive 620ms cubic-bezier(0.16, 1, 0.3, 1) both; will-change: transform, opacity; }
+  @keyframes leave { to { opacity: 0; transform: translateX(calc(var(--dir) * -48px)); } }
+  @keyframes arrive { from { opacity: 0; transform: translateX(calc(var(--dir) * 72px)); } }
+  /* The map fills the whole screen, so it fades without sliding. */
+  #screen-map.out, .screen.plain.out { animation-name: fade-out; }
+  #screen-map.in, .screen.plain.in { animation-name: fade-in; animation-duration: 520ms; }
+  @keyframes fade-out { to { opacity: 0; } }
+  @keyframes fade-in { from { opacity: 0; } }
+  /* Parts of the arriving screen settle in one after another (delays are set per element). */
+  .screen.in .rise { animation: rise 560ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+  .screen.in .pop { animation: pop 520ms cubic-bezier(0.2, 1.25, 0.4, 1) both; }
+  .screen.in .fadein { animation: fade-in 500ms ease-out both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(18px); } }
+  @keyframes pop { from { opacity: 0; transform: scale(0.5); } }
+  /* One accent line sweeps under the header on every change of screen. */
+  .sweep { position: absolute; left: 92px; right: 92px; top: 129px; height: 3px; border-radius: 2px; background: var(--accent); opacity: 0; transform: scaleX(0); transform-origin: left center; pointer-events: none; z-index: 3; }
+  .sweep.back { transform-origin: right center; }
+  .sweep.run { animation: sweep 760ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+  @keyframes sweep { 0% { opacity: 0.95; transform: scaleX(0); } 55% { opacity: 0.95; transform: scaleX(1); } 100% { opacity: 0; transform: scaleX(1); } }
+  .tab { transition: color 300ms ease; }
 
   /* Stats matrix */
   .matrix { display: flex; flex-direction: column; height: 100%; }
@@ -88,10 +116,10 @@
   .row > .lbl { font-size: 23px; font-weight: 700; color: var(--ink-2); padding-left: 0; white-space: nowrap; }
   .row > .all { background: var(--raised); align-self: stretch; display: flex; align-items: center; justify-content: flex-end; }
   .row > .all .n { padding: 0; }
-  .row.cols { flex: 0 0 92px; border-top: 0; align-items: end; }
+  .row.cols { flex: 0 0 78px; border-top: 0; align-items: end; }
   .row.cols > div { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; padding-bottom: 10px; }
   .row.cols .logo { background: #fff; border-radius: 9px; padding: 6px 10px; display: flex; }
-  .row.cols .logo img { height: 34px; width: auto; display: block; }
+  .row.cols .logo img { height: 40px; width: auto; max-width: 178px; object-fit: contain; display: block; }
   .row.cols b { font-size: 22px; font-weight: 800; white-space: nowrap; }
   .row.cols b span { color: var(--ink-3); font-weight: 700; }
   .row.cols .all { justify-content: flex-end; border-radius: 14px 14px 0 0; }
@@ -177,8 +205,7 @@
   .kmore { font-size: 20px; font-weight: 700; color: var(--ink-3); padding: 2px 4px; }
 
   /* Job map */
-  .map { position: absolute; inset: 0; overflow: hidden; background: #050506; z-index: 0; }
-  #screen-map { animation: none; }
+  .map { position: absolute; left: -92px; top: -136px; width: 1920px; height: 1080px; overflow: hidden; background: #050506; z-index: 0; }
   .head, .strip { position: relative; z-index: 2; }
   .map .bg { position: absolute; inset: 0; width: 100%; height: 100%; }
   .map .fade { position: absolute; left: 0; right: 0; pointer-events: none; }
@@ -243,7 +270,7 @@
   .strip .sep { width: 1px; height: 26px; background: var(--hairline); flex: none; }
   .strip .sum { flex: none; color: var(--ink-3); }
 
-  @media (prefers-reduced-motion: reduce) { .screen, .blk.live .st svg { animation: none; } .tab i b { display: none; } }
+  @media (prefers-reduced-motion: reduce) { .screen, .screen *, .sweep, .blk.live .st svg { animation: none !important; } .tab i b { display: none; } }
 </style>
 </head>
 <body>
@@ -263,11 +290,14 @@
       <div class="clock"><b id="clock"></b><small id="status">Loading…</small></div>
     </header>
 
+    <div class="sweep" id="sweep"></div>
+    <div class="screens">
     <main class="screen" id="screen-stats" role="tabpanel" aria-labelledby="tab-stats"></main>
-    <main class="screen" id="screen-schedule" role="tabpanel" aria-labelledby="tab-schedule" hidden></main>
-    <main class="screen" id="screen-board" role="tabpanel" aria-labelledby="tab-board" hidden></main>
-    <main class="screen" id="screen-map" role="tabpanel" aria-labelledby="tab-map" hidden></main>
-    <main class="screen" id="screen-photos" role="tabpanel" aria-labelledby="tab-photos" hidden></main>
+    <main class="screen parked" id="screen-schedule" role="tabpanel" aria-labelledby="tab-schedule" aria-hidden="true"></main>
+    <main class="screen parked" id="screen-board" role="tabpanel" aria-labelledby="tab-board" aria-hidden="true"></main>
+    <main class="screen parked" id="screen-map" role="tabpanel" aria-labelledby="tab-map" aria-hidden="true"></main>
+    <main class="screen parked" id="screen-photos" role="tabpanel" aria-labelledby="tab-photos" aria-hidden="true"></main>
+    </div>
 
     <footer class="strip" id="strip"></footer>
   </div>
@@ -398,7 +428,7 @@
     var h = '<div class="matrix">';
     h += '<div class="row cols"><div></div>' + LOCS.map(function (l) {
       return '<div>' + (l.logo ? '<span class="logo"><img src="' + BASE + '/' + l.logo + '" alt=""></span>' : '') +
-        '<b>' + l.name + ' <span>' + l.city + '</span></b></div>';
+        (l.logo ? '' : '<b>' + l.name + ' <span>' + l.city + '</span></b>') + '</div>';
     }).join('') + '<div class="all"><b>Total</b></div></div>';
 
     h += group('Today');
@@ -430,10 +460,13 @@
 
   // ---------- Schedule ----------
   function short(name) { var p = name.split(' '); return p[0] + '<span>' + p[1].charAt(0) + '.</span>'; }
+  // "Late" (a visit past its window and not marked done) is off for now: crews complete visits in JobNimbus,
+  // and until those completions reach DryOps the flag is wrong too often. Set to true to bring it back.
+  var SHOW_LATE = false;
   function stateOf(v) {
     if (v.status === 'completed') return 'done';
     if (v.status === 'in_progress') return 'live';
-    if (v.e <= NOW_MIN) return 'late';
+    if (SHOW_LATE && v.e <= NOW_MIN) return 'late';
     return '';
   }
   // A crew in neighbouring columns shares one wide block; the same customer + type overlapping merges into one.
@@ -538,9 +571,40 @@
   }
   function crewLabel(techs) { return techs.length > 1 ? techs.map(function (t) { return t.split(' ')[0]; }).join(' + ') : techs[0]; }
 
+  // The base map is thousands of line segments. Drawn as live shapes it has to be redrawn whenever the screen is
+  // repainted; baked once into a bitmap it is just an image.
+  var MAP_CANVAS = null, baking = false;
+  function mapBaseSvg(offY) {
+    return '<g transform="translate(0,' + offY + ')"><path d="' + MAP.water + '" fill="#0E1B29" />' +
+      '<path d="' + MAP.trunk + '" fill="none" stroke="#2A2A2D" stroke-width="1.6" stroke-linejoin="round" />' +
+      '<path d="' + MAP.motorway + '" fill="none" stroke="#3F3F44" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" />' +
+      MAP.cities.map(function (c) {
+        return '<text x="' + c[1] + '" y="' + (c[2] + 6) + '" text-anchor="middle" font-family="Roboto, Helvetica, Arial, sans-serif" font-size="' + (c[3] ? 26 : 19) + '" font-weight="' + (c[3] ? 800 : 700) +
+          '" fill="' + (c[3] ? '#AEAEB2' : '#8E8E93') + '" paint-order="stroke" stroke="#050506" stroke-width="5" stroke-linejoin="round">' + c[0] + '</text>';
+      }).join('') + '</g>';
+  }
+  function bakeMap() {
+    if (baking || !MAP || MAP.img) return;
+    baking = true;
+    var k = Math.min(HEAVY ? 1.5 : 2, Math.max(1, window.devicePixelRatio || 1) * (parseFloat((document.getElementById('stage').style.transform.match(/scale\(([\d.]+)\)/) || [0, 1])[1]) || 1));
+    var w = Math.round(1920 * k), h = Math.round(1080 * k);
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '" viewBox="-92 -136 1920 1080"><rect x="-92" y="-136" width="1920" height="1080" fill="#050506"/>' +
+      mapBaseSvg((SCREEN_H - MAP.h) / 2) + '</svg>';
+    var img = new Image();
+    img.onload = function () {
+      try {
+        var c = document.createElement('canvas'); c.width = w; c.height = h; c.className = 'bg';
+        c.getContext('2d').drawImage(img, 0, 0, w, h);
+        MAP_CANVAS = c; renderMap();
+      } catch (e) { /* keep the live shapes */ }
+    };
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  }
+
   function renderMap() {
     var el = document.getElementById('screen-map');
     if (!MAP) { el.innerHTML = ''; return; }
+    if (!MAP_CANVAS && !MAP.img) bakeMap();
     var W = 1736, H = SCREEN_H, offY = (H - MAP.h) / 2;
     function px(lat, lng) {
       var x = (lng + 180) / 360 * MAP.n;
@@ -604,10 +668,11 @@
       office = '<div class="office" style="left:' + op[0].toFixed(1) + 'px;top:' + op[1].toFixed(1) + 'px"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V4.5L13 2v4h7v15h-6v-4h-4v4H4Zm3-4h2v-2H7v2Zm0-4h2v-2H7v2Zm0-4h2V7H7v2Zm8 8h2v-2h-2v2Zm0-4h2v-2h-2v2Z"/></svg>' + (OFFICE.label || 'Office') + '</div>';
     }
     // The map fills the whole stage behind the header and the strip; pins and cards stay in the clear middle ("safe") area.
-    el.innerHTML = '<div class="map"><svg class="bg" viewBox="-92 -136 1920 1080" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Map">' + base + '</svg>' +
+    el.innerHTML = '<div class="map">' + (MAP_CANVAS ? '' : '<svg class="bg" viewBox="-92 -136 1920 1080" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Map">' + base + '</svg>') +
       '<div class="fade t"></div><div class="fade b"></div><div class="safe" style="height:' + H + 'px">' +
       '<svg viewBox="0 0 ' + W + ' ' + H + '" aria-hidden="true"><g stroke="#fff" stroke-opacity="0.75" stroke-width="2">' + lines + '</g></svg>' + pins + office + cards +
       '<div class="key"><span><i style="background:#2A8FD3"></i>In progress</span><span><i style="background:#6E6E73"></i>Pending abatement</span>' + (MAP.img ? '' : '<small>© OpenStreetMap contributors</small>') + '</div></div></div>';
+    if (MAP_CANVAS) { var holder = el.querySelector('.map'); holder.insertBefore(MAP_CANVAS, holder.firstChild); }
   }
 
   // ---------- Photo feed ----------
@@ -626,7 +691,7 @@
       return '<figure data-i="' + idx + '" class="' + (PH.browsing && idx === PH.sel ? 'sel' : '') + '"><img src="' + BASE + '/photo/' + ph.id + '" alt="" loading="lazy"><time class="when">' + ph.t + '</time>' + cap(ph) + '</figure>';
     }).join('');
     var chip = PH.browsing ? '<b>' + (PH.sel + 1) + ' of ' + PHOTOS.length + '</b>' : '<b>Latest</b>';
-    el.innerHTML = '<div class="feed' + (PH.browsing ? ' browsing' : '') + '"><figure class="hero" data-i="' + PH.sel + '"><img src="' + BASE + '/photo/' + hero.id + '" alt=""><time class="when">' + chip + hero.t + '</time>' + cap(hero) + '</figure>' +
+    el.innerHTML = '<div class="feed' + (PH.browsing ? ' browsing' : '') + '"><figure class="hero" data-i="' + PH.sel + '"><img src="' + BASE + '/photo/' + hero.id + '?l=1" alt=""><time class="when">' + chip + hero.t + '</time>' + cap(hero) + '</figure>' +
       '<div class="grid">' + tiles + '</div></div>';
     var sub = PH.browsing ? 'Arrows to browse · Back to leave' : PHOTO_DAY.total + ' today · ' + PHOTO_DAY.people + ' people · press OK to browse';
     TITLES.photos[1] = sub;
@@ -674,16 +739,86 @@
   var ORDER = ['stats', 'schedule', 'board', 'map', 'photos'], current = 'stats', paused = false, ROTATE_MS = 40000, timer = null;
   var TITLES = { stats: ['Stats', ''], schedule: ['Team schedule', ''], photos: ['Photo feed', ''], board: ['Job board', ''], map: ['Job map', ''] };
   var SCREEN_H = 808;   // the stage's free height between the header and the strip
-  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches, booted = false;
 
-  function show(name, fromHash) {
-    if (PH.browsing && name !== 'photos') { PH.browsing = false; PH.sel = 0; clearTimeout(PH.idle); paused = false; renderPhotos(); }
-    current = name;
+  // What settles in, and how, when a screen arrives: [selector, animation class, ms between elements, ms before the first].
+  var ARRIVALS = {
+    stats: [['.row', 'rise', 24, 60]],
+    schedule: [['.techs h3', 'rise', 26, 40], ['.blk', 'rise', 30, 160], ['.axis span', 'fadein', 0, 120]],
+    board: [['.kcol', 'rise', 55, 40]],
+    map: [['.pin', 'pop', 20, 180], ['.office', 'fadein', 0, 500], ['.jcard', 'rise', 70, 520], ['.safe > svg', 'fadein', 0, 700]],
+    photos: [['.hero', 'rise', 0, 40], ['.grid figure', 'rise', 34, 140]]
+  };
+  var swapTimer = null, settleTimer = null;
+  // ?perf=1 on the board address makes the page report how smoothly each change of screen ran (to the browser console).
+  var PERF = /[?&]perf=1/.test(location.search);
+  var ANIM = (/[?&]anim=(\w+)/.exec(location.search) || [])[1] || 'full';   // full | fade | none (for comparing on a TV)
+  function probe(label) {
+    if (!PERF || !window.requestAnimationFrame) return;
+    var t0 = performance.now(), last = t0, gaps = [];
+    function frame(now) {
+      gaps.push(now - last); last = now;
+      if (now - t0 < 1600) return requestAnimationFrame(frame);
+      var worst = Math.max.apply(null, gaps), slow = gaps.filter(function (g) { return g > 34; }).length;
+      console.log('BOARDPERF ' + label + ' frames=' + gaps.length + ' first=' + Math.round(gaps[0]) + 'ms worst=' + Math.round(worst) + 'ms slow=' + slow + ' fps=' + Math.round(gaps.length / 1.6));
+    }
+    requestAnimationFrame(frame);
+  }
+  function park(el) { el.className = 'screen parked'; el.setAttribute('aria-hidden', 'true'); }
+  // On a 4K surface every extra moving layer is four times the pixels: the parts of a screen settle in one by
+  // one only below that, and the whole screen moves as one layer above it.
+  var HEAVY = (window.devicePixelRatio || 1) > 2.5;
+  // Which screens stay drawn while they are not showing. Below 4K: all of them. At 4K a drawn screen is about
+  // 33 MB of picture, and five of them (plus the map and the photos) is more than a TV gives one page, so only
+  // the screen that comes next is kept ready; the others are dropped until their turn approaches.
+  var arrangeTimer = null, KEEP_ALL = /[?&]keep=all/.test(location.search);
+  function arrange() {
+    var next = ORDER[(ORDER.indexOf(current) + 1) % ORDER.length];
     ORDER.forEach(function (s) {
-      document.getElementById('screen-' + s).hidden = s !== name;
-      document.getElementById('tab-' + s).setAttribute('aria-selected', String(s === name));
+      var el = document.getElementById('screen-' + s);
+      if (s === current || /\b(in|out)\b/.test(el.className)) return;
+      if (KEEP_ALL || s === next) park(el);
+      else { el.className = 'screen gone'; el.setAttribute('aria-hidden', 'true'); }
     });
-    document.body.style.background = name === 'map' ? '#050506' : '';   // the surround matches the full-screen map
+  }
+  function swap(from, to, dir) {
+    probe((from || '-') + '>' + to);
+    var a = from ? document.getElementById('screen-' + from) : null, b = document.getElementById('screen-' + to);
+    clearTimeout(swapTimer); clearTimeout(settleTimer);
+    ORDER.forEach(function (s) {
+      var el = document.getElementById('screen-' + s);
+      if (el !== a && el !== b && /\b(in|out)\b/.test(el.className)) park(el);
+    });
+    b.removeAttribute('aria-hidden');
+    clearTimeout(arrangeTimer);
+    if (!a || a === b || reduce || ANIM === 'none') { if (a && a !== b) park(a); b.className = 'screen'; arrangeTimer = setTimeout(arrange, 600); return; }
+    var way = (dir < 0 ? ' back' : ' fwd') + (ANIM === 'fade' ? ' plain' : '');
+    a.className = 'screen out' + way;
+    b.className = 'screen in' + way;
+    var marked = [];
+    (ANIM === 'fade' || HEAVY ? [] : ARRIVALS[to] || []).forEach(function (rule) {
+      var els = b.querySelectorAll(rule[0]);
+      for (var i = 0; i < els.length; i++) { els[i].classList.add(rule[1]); els[i].style.animationDelay = (rule[3] + Math.min(i, 30) * rule[2]) + 'ms'; marked.push([els[i], rule[1]]); }
+    });
+    var line = document.getElementById('sweep');
+    line.className = 'sweep' + (dir < 0 ? ' back' : ''); void line.offsetWidth; line.className += ' run';
+    swapTimer = setTimeout(function () { park(a); }, 360);
+    arrangeTimer = setTimeout(arrange, HEAVY ? 1100 : 400);
+    // Once everything has settled the animation classes come off, so a later redraw of the screen does not replay them.
+    settleTimer = setTimeout(function () {
+      b.className = 'screen';
+      marked.forEach(function (m) { m[0].classList.remove(m[1]); m[0].style.animationDelay = ''; });
+    }, HEAVY ? 800 : 2200);
+  }
+
+  function show(name, fromHash, dir) {
+    if (PH.browsing && name !== 'photos') { PH.browsing = false; PH.sel = 0; clearTimeout(PH.idle); paused = false; renderPhotos(); }
+    var from = current;
+    if (dir == null) dir = ORDER.indexOf(name) >= ORDER.indexOf(from) ? 1 : -1;
+    current = name;
+    ORDER.forEach(function (s) { document.getElementById('tab-' + s).setAttribute('aria-selected', String(s === name)); });
+    swap(booted ? from : null, name, dir);
+    booted = true;
     document.getElementById('title').textContent = TITLES[name][0];
     document.getElementById('subtitle').textContent = TITLES[name][1];
     if (!fromHash) { try { history.replaceState(null, '', '#' + name); } catch (e) {} }
@@ -692,15 +827,15 @@
   function restart() {
     clearTimeout(timer);
     var bars = document.querySelectorAll('.tab i b');
-    for (var i = 0; i < bars.length; i++) { bars[i].style.transition = 'none'; bars[i].style.width = '0'; }
+    for (var i = 0; i < bars.length; i++) { bars[i].style.transition = 'none'; bars[i].style.transform = 'scaleX(0)'; }
     var bar = document.querySelector('#tab-' + current + ' i b');
-    if (paused) { if (bar) bar.style.width = '100%'; return; }
+    if (paused) { if (bar) bar.style.transform = 'scaleX(1)'; return; }
     if (bar && !reduce) {
       void bar.offsetWidth;
-      bar.style.transition = 'width ' + ROTATE_MS + 'ms linear';
-      bar.style.width = '100%';
+      bar.style.transition = 'transform ' + ROTATE_MS + 'ms linear';
+      bar.style.transform = 'scaleX(1)';
     }
-    timer = setTimeout(function () { show(ORDER[(ORDER.indexOf(current) + 1) % ORDER.length]); }, ROTATE_MS);
+    timer = setTimeout(function () { show(ORDER[(ORDER.indexOf(current) + 1) % ORDER.length], false, 1); }, ROTATE_MS);
   }
   function setPaused(p) {
     paused = p;
@@ -710,7 +845,7 @@
     btn.querySelector('span').textContent = p ? 'Paused' : '';
     restart();
   }
-  function step(d) { show(ORDER[(ORDER.indexOf(current) + d + ORDER.length) % ORDER.length]); }
+  function step(d) { show(ORDER[(ORDER.indexOf(current) + d + ORDER.length) % ORDER.length], false, d); }
 
   document.querySelectorAll('.tab').forEach(function (t) {
     t.addEventListener('click', function () { show(t.getAttribute('data-screen')); });
@@ -746,8 +881,16 @@
 
   // ---------- Live data ----------
   var lastOk = 0, failures = 0;
+  var drawn = {};
+  function draw(name, signature, fn) { if (drawn[name] === signature) return; drawn[name] = signature; fn(); }
   function renderAll() {
-    renderStats(); renderSchedule(); renderBoard(); renderMap(); renderPhotos(); renderStrip();
+    var visits = JSON.stringify(VISITS);
+    draw('stats', JSON.stringify(LOCS) + MONTH_LABEL, renderStats);
+    draw('schedule', visits + NOW_MIN + JSON.stringify(COLS), renderSchedule);
+    draw('board', JSON.stringify(BOARD), renderBoard);
+    draw('map', JSON.stringify(MAPJOBS) + visits + JSON.stringify(OFFICE) + !!MAP, renderMap);
+    draw('photos', PHOTOS.map(function (p) { return p.id; }).join(',') + PHOTO_DAY.total, renderPhotos);
+    renderStrip();
     document.getElementById('subtitle').textContent = TITLES[current][1];
   }
   function clockText(date) {
