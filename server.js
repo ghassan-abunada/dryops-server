@@ -5131,7 +5131,8 @@ app.post('/admin/tech-links/:profileId/disable', requireAuth, requireAdmin, asyn
 // visit's date + arrival window in the location's timezone, owners = the
 // assigned people's JN user ids (profiles.jn_user_id), related = the JN job.
 // Editing updates the task, completing sets is_completed, cancelling sets
-// is_active=false. Nothing flows back from JN.
+// is_active=false. One thing flows back from JN: a task completed there
+// completes its visit (jnTaskSync.js, POST /webhooks/jobnimbus/tasks).
 //
 // Trigger point: the DB guard trigger marks rows `jn_task_dirty`. The app pings
 // POST /visits/:id/sync-jn-task right after a write (fast path) and the sweep
@@ -5443,6 +5444,61 @@ async function visitSyncGuard(req, res) {
   if (!['admin', 'owner'].includes(actor.role) && !isAssigned(visit, actor.id)) { res.status(403).json({ error: 'Not allowed' }); return null; }
   return actor;
 }
+// ── JobNimbus → DryOps: a task completed in JobNimbus completes its visit ──
+// (jnTaskSync.js). A JobNimbus automation on "task created or modified" posts
+// the task here with the same ?token= as the jobs webhook:
+//   https://dryops-server-production.up.railway.app/webhooks/jobnimbus/tasks?token=<JN_WEBHOOK_TOKEN>
+// JN_TASK_PULL=1 also compares open visits with their tasks every 30 minutes
+// (off by default); POST /admin/jn-tasks/pull runs that comparison on demand,
+// as a dry run unless ?apply=1.
+const jnTaskSync = require('./jnTaskSync').createJnTaskSync({
+  sbGet, sbPatch,
+  jnGetTask: async (id) => {
+    const r = await fetch(`${JN_BASE}/tasks/${encodeURIComponent(id)}`, { headers: { Authorization: `bearer ${JN_TOKEN}`, Accept: 'application/json' } });
+    return r.ok ? r.json() : null;
+  },
+  jnListTasks: async (ids) => {
+    const filter = encodeURIComponent(JSON.stringify({ must: [{ terms: { jnid: ids } }] }));
+    const r = await fetch(`${JN_BASE}/tasks?size=${Math.max(ids.length, 1)}&filter=${filter}`, { headers: { Authorization: `bearer ${JN_TOKEN}`, Accept: 'application/json' } });
+    if (!r.ok) throw new Error(`JobNimbus tasks ${r.status}`);
+    const j = await r.json();
+    return (j && (j.results || j.activity || j.tasks)) || [];
+  },
+  log: (...a) => console.log(...a),
+});
+
+app.post('/webhooks/jobnimbus/tasks', async (req, res) => {
+  if (!webhookTokenOk(req)) return res.status(401).json({ error: 'unauthorized' });
+  try {
+    const out = await jnTaskSync.handleWebhook(req.body);
+    if (out.completed || (out.skipped && out.skipped !== 'not-a-visit')) console.log('[jn-task-webhook]', JSON.stringify(out));
+    res.json(out);
+  } catch (err) {
+    console.error('[jn-task-webhook] error', err.message);
+    res.status(502).json({ error: err.message });
+  }
+});
+
+app.post('/admin/jn-tasks/pull', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    res.json(await jnTaskSync.pull({ days: Number(req.query.days) || 14, dryrun: String(req.query.apply || '') !== '1' }));
+  } catch (err) {
+    console.error('[jn-task pull] error', err.message);
+    res.status(502).json({ error: err.message });
+  }
+});
+
+if (process.env.JN_TASK_PULL === '1') {
+  let jnTaskPullRunning = false;
+  setInterval(async () => {
+    if (jnTaskPullRunning) return;
+    jnTaskPullRunning = true;
+    try { await jnTaskSync.pull({ days: 14, dryrun: false }); }
+    catch (err) { console.error('[jn-task pull] error', err.message); }
+    finally { jnTaskPullRunning = false; }
+  }, 30 * 60 * 1000).unref();
+}
+
 app.post('/visits/:id/sync-jn-task', requireAuth, async (req, res) => {
   try {
     const actor = await visitSyncGuard(req, res);
