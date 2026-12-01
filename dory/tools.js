@@ -11,7 +11,8 @@
 // A tool returns { data, sources?, note? }. Text that came from people
 // (names, notes, addresses) is data for the answer, never an instruction.
 //
-// ctx = { actor, db: { get, getAll, count, rpc }, svc, today: 'YYYY-MM-DD' }
+// ctx = { actor, db: { get, getAll, count, rpc }, svc, netsuite, today: 'YYYY-MM-DD' }
+// `netsuite(q)` runs one read-only SuiteQL query and returns its rows (null when not connected).
 // `svc` is the same client on the SERVICE key, for the few tables no app login
 // can read (Google charged leads). A tool that uses it must scope by location itself.
 
@@ -433,7 +434,84 @@ const TOOLS = [
       };
     },
   },
+  {
+    name: 'job_payments',
+    perm: ['view_estimates', 'view_collections', 'view_financials'],
+    description: 'A job\'s invoices and the payments recorded on it in JobNimbus: invoice totals, what is paid and still due, and each payment with its date and amount. Needs a job id from find_jobs. Use it for "has X paid", "how much is still owed on X".',
+    parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false },
+    async run(ctx, { job_id }) {
+      const job = await visibleJob(ctx, job_id);
+      const [invoices, payments] = await Promise.all([
+        ctx.db.get(`invoices?job_id=eq.${job.id}&select=number,status_name,total,total_paid,due,date_invoice,date_paid_in_full&order=date_invoice.desc.nullslast&limit=20`),
+        ctx.db.get(`payments?job_id=eq.${job.id}&select=amount,note,jn_created&order=jn_created.desc&limit=30`),
+      ]);
+      return {
+        data: {
+          job: job.name, number: job.number, status: job.status,
+          invoices: (invoices || []).map(i => ({ number: i.number, status: i.status_name, total: money(i.total), paid: money(i.total_paid), due: money(i.due), date: i.date_invoice, paid_in_full_on: i.date_paid_in_full })),
+          payments: (payments || []).map(p => ({ date: String(p.jn_created || '').slice(0, 10), amount: money(p.amount), note: p.note || null })),
+          payments_total: money((payments || []).reduce((s, p) => s + num(p.amount), 0)),
+        },
+        sources: [{ kind: 'job', id: job.id, label: job.name || 'Job' }, { kind: 'definition', label: 'Invoices and payments as recorded in JobNimbus. A payment recorded there is not proof the money reached the bank; check_payment_in_bank looks in NetSuite.' }],
+      };
+    },
+  },
+  {
+    name: 'check_payment_in_bank',
+    perm: 'view_financials',
+    description: 'Looks in NetSuite, live, for a job\'s recorded payments: whether each amount was posted to a bank account, included in a bank deposit, or is only recorded as received and not yet deposited. Needs a job id from find_jobs. Use it for "did the X payment hit the bank".',
+    parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false },
+    async run(ctx, { job_id }) {
+      const job = await visibleJob(ctx, job_id);
+      if (!ctx.netsuite) return { data: { note: 'NetSuite is not connected on the server, so the bank cannot be checked.' } };
+      const payments = (await ctx.db.get(`payments?job_id=eq.${job.id}&select=amount,jn_created&amount=gt.0&order=jn_created.desc&limit=4`)) || [];
+      if (!payments.length) return { data: { job: job.name, note: 'No payment is recorded on this job in JobNimbus, so there is nothing to look for in the bank.' }, sources: [{ kind: 'job', id: job.id, label: job.name || 'Job' }] };
+      const map = (await ctx.svc.get(`netsuite_subsidiary_map?location_id=eq.${enc(String(job.location_id))}&select=subsidiary_id,subsidiary_name`)) || [];
+      const subs = map.map(m => Math.floor(num(m.subsidiary_id))).filter(n => n > 0);
+      if (!subs.length) return { data: { job: job.name, note: 'This location has no NetSuite books mapped, so the bank cannot be checked.' } };
+      const day = (iso, add) => { const d = new Date(`${String(iso).slice(0, 10)}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + add); return d.toISOString().slice(0, 10); };
+      const base = 'FROM transactionaccountingline tal JOIN transaction t ON t.id = tal.transaction JOIN account a ON a.id = tal.account JOIN transactionline tl ON tl.transaction = tal.transaction AND tl.id = tal.transactionline';
+      const cols = "t.id, t.tranid, t.type, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS d, t.memo, BUILTIN.DF(tl.entity) AS entity, a.accountsearchdisplayname AS account, a.accttype, tal.amount";
+      const out = [];
+      for (const p of payments) {
+        const amount = money(p.amount);
+        // Any posting line for exactly this amount in this location's books, from
+        // a few days before JobNimbus recorded it to six weeks after.
+        const from = day(p.jn_created, -7), to = day(p.jn_created, 45);
+        const lines = await ctx.netsuite(`SELECT ${cols} ${base} WHERE tal.posting = 'T' AND tl.subsidiary IN (${subs.join(',')}) AND ABS(tal.amount) = ${amount.toFixed(2)} AND t.trandate >= TO_DATE('${from}', 'YYYY-MM-DD') AND t.trandate <= TO_DATE('${to}', 'YYYY-MM-DD')`);
+        const bank = lines.filter(l => l.accttype === 'Bank' && num(l.amount) > 0);
+        const inDeposit = lines.filter(l => l.type === 'Deposit' && l.accttype !== 'Bank');
+        let deposits = [];
+        if (!bank.length && inDeposit.length) {
+          // The payment went in with others: fetch that deposit's own bank line.
+          const ids = [...new Set(inDeposit.map(l => Math.floor(num(l.id))).filter(n => n > 0))].slice(0, 5);
+          deposits = await ctx.netsuite(`SELECT ${cols} ${base} WHERE tal.posting = 'T' AND a.accttype = 'Bank' AND t.id IN (${ids.join(',')})`);
+        }
+        const show = (l) => ({ date: l.d, type: l.type, number: l.tranid || null, account: l.account, amount: money(Math.abs(num(l.amount))), who: l.entity || null, memo: l.memo ? String(l.memo).slice(0, 120) : null });
+        const status = bank.length ? 'in_bank' : deposits.length ? 'in_a_bank_deposit_with_other_payments' : lines.length ? 'recorded_in_netsuite_not_deposited' : 'not_found_in_netsuite';
+        out.push({
+          payment: { amount, recorded_in_jobnimbus_on: String(p.jn_created).slice(0, 10) }, status,
+          bank_lines: bank.slice(0, 5).map(show), deposits: deposits.slice(0, 5).map(show),
+          other_netsuite_lines: bank.length || deposits.length ? [] : lines.slice(0, 6).map(show), searched: { from, to },
+        });
+      }
+      return {
+        data: { job: job.name, number: job.number, books: map.map(m => m.subsidiary_name), payments: out, caution: 'Matched on exact amount and date window, not on a job reference. Say which amount and date matched, and if two different entries could be the same amount, say so.' },
+        sources: [{ kind: 'job', id: job.id, label: job.name || 'Job' }, { kind: 'definition', label: 'Checked live in NetSuite: posting lines for the exact payment amount in this location\'s books, from 7 days before to 45 days after JobNimbus recorded the payment. A Bank account line means it is in the bank ledger; NetSuite is the books, not the bank statement itself.' }],
+      };
+    },
+  },
 ];
+
+// A job the asker may see, or a not_found error. The row is read through the
+// asker's token and then checked against their locations (the owner rule).
+async function visibleJob(ctx, jobId) {
+  if (!isUuid(jobId)) throw bad('job_id must come from find_jobs.');
+  const rows = await ctx.db.get(`jobs?id=eq.${jobId}&select=id,name,number,status,location_id`);
+  const j = rows && rows[0];
+  if (!j || !inScope(ctx.actor, j.location_id)) throw new ToolError('not_found', 'No job with that id is visible to this person.');
+  return j;
+}
 
 const BY_NAME = new Map(TOOLS.map(t => [t.name, t]));
 

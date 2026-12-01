@@ -83,6 +83,8 @@ const EXPECT = {
   card_spend: ['admin', 'owner', 'executive', 'expansion_manager'],
   count_calls: ['admin', 'executive', 'expansion_manager'],
   google_paid_leads: ['admin', 'owner', 'executive', 'expansion_manager'],
+  job_payments: ['admin', 'owner', 'executive', 'expansion_manager'],
+  check_payment_in_bank: ['admin', 'owner', 'executive', 'expansion_manager'],
 };
 
 test('every tool is in the matrix', () => {
@@ -208,6 +210,53 @@ test('google_paid_leads: an owner with no locations in scope reads nothing', asy
   const svc = fakeDb();
   await runTool(ctxFor(actorOf('owner'), fakeDb(), svc), 'google_paid_leads', { from: '2026-11-01', to: '2026-11-30', location_ids: [LOC_B] });
   assert.match(svc.calls.find(p => p.startsWith('lsa_leads_located')), /00000000-0000-0000-0000-000000000000/);
+});
+
+const payJob = { id: LOC_A, name: 'Enna Holcomb (DAL - MIT)', number: '36726', status: 'Pending Payment', location_id: LOC_A };
+function payCtx(actor, nsRows) {
+  const db = fakeDb({ jobs: [payJob], payments: [{ amount: 22977.65, jn_created: '2026-11-16T19:00:00+00:00' }], locations: [{ id: LOC_A, name: 'A1 Dallas' }] });
+  const svc = fakeDb({ netsuite_subsidiary_map: [{ subsidiary_id: 7, subsidiary_name: 'A1 Dallas LLC' }] });
+  const queries = [];
+  const ctx = ctxFor(actor, db, svc);
+  ctx.netsuite = async (q) => { queries.push(q); return nsRows(q, queries.length); };
+  return { ctx, queries };
+}
+
+test('check_payment_in_bank: a bank line for the exact amount means it is in the bank', async () => {
+  const { ctx, queries } = payCtx(actorOf('owner'), () => [{ id: 9, tranid: 'DEP12', type: 'Deposit', d: '2026-11-18', account: '1000 Chase Operating', accttype: 'Bank', amount: 22977.65 }]);
+  const d = JSON.parse((await runTool(ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
+  assert.strictEqual(d.payments[0].status, 'in_bank');
+  assert.strictEqual(d.payments[0].bank_lines[0].date, '2026-11-18');
+  assert.match(queries[0], /tl\.subsidiary IN \(7\) AND ABS\(tal\.amount\) = 22977\.65 AND t\.trandate >= TO_DATE\('2026-11-09'/);
+  assert.match(queries[0], /<= TO_DATE\('2026-12-31'/);
+});
+
+test('check_payment_in_bank: a batched deposit is followed to its bank line; undeposited and missing are told apart', async () => {
+  const batched = payCtx(actorOf('admin'), (q, n) => n === 1
+    ? [{ id: 44, type: 'Deposit', d: '2026-11-20', account: '1499 Undeposited Funds', accttype: 'OthCurrAsset', amount: -22977.65 }]
+    : [{ id: 44, type: 'Deposit', d: '2026-11-20', account: '1000 Chase Operating', accttype: 'Bank', amount: 61200 }]);
+  const b = JSON.parse((await runTool(batched.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
+  assert.strictEqual(b.payments[0].status, 'in_a_bank_deposit_with_other_payments');
+  assert.strictEqual(b.payments[0].deposits[0].amount, 61200);
+  assert.match(batched.queries[1], /t\.id IN \(44\)/);
+  const held = payCtx(actorOf('admin'), () => [{ id: 5, type: 'CustPymt', d: '2026-11-16', account: '1499 Undeposited Funds', accttype: 'OthCurrAsset', amount: 22977.65 }]);
+  assert.strictEqual(JSON.parse((await runTool(held.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result).payments[0].status, 'recorded_in_netsuite_not_deposited');
+  const none = payCtx(actorOf('admin'), () => []);
+  assert.strictEqual(JSON.parse((await runTool(none.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result).payments[0].status, 'not_found_in_netsuite');
+});
+
+test('payment lookups refuse a job outside the asker\'s locations and never query NetSuite for it', async () => {
+  const { ctx, queries } = payCtx(actorOf('owner', { location_ids: [LOC_B] }), () => []);
+  assert.match((await runTool(ctx, 'check_payment_in_bank', { job_id: LOC_A })).result, /not_found/);
+  assert.match((await runTool(ctx, 'job_payments', { job_id: LOC_A })).result, /not_found/);
+  assert.strictEqual(queries.length, 0);
+});
+
+test('job_payments totals what JobNimbus recorded', async () => {
+  const { ctx } = payCtx(actorOf('owner'), () => []);
+  const d = JSON.parse((await runTool(ctx, 'job_payments', { job_id: LOC_A })).result);
+  assert.strictEqual(d.payments_total, 22977.65);
+  assert.strictEqual(d.payments[0].date, '2026-11-16');
 });
 
 // ── Budget ───────────────────────────────────────────────────────────────────

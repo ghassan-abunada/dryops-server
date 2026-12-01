@@ -85,6 +85,23 @@ module.exports = function mountDory(app, deps) {
   const busy = new Set(); // one question at a time per person
   const modelCache = new Map();
 
+  // Read-only SuiteQL against NetSuite with the credentials the Financials sync
+  // uses (netsuiteSync.js). Null when NetSuite is not connected.
+  let nsCred = null, nsAt = 0;
+  async function netsuiteQuery(q) {
+    const { supabaseStore, parseKey, decryptSecrets } = require('../netsuiteIntake');
+    const { suiteql } = require('../netsuiteClient');
+    if (!nsCred || Date.now() - nsAt > 10 * 60e3) {
+      const key = parseKey(process.env.NETSUITE_ENC_KEY);
+      const row = key ? await supabaseStore({ url: SUPABASE_URL, serviceKey: SUPABASE_SERVICE_KEY }).get() : null;
+      if (!row) throw new Error('NetSuite credentials are not available');
+      nsCred = { accountId: row.account_id, secrets: decryptSecrets(row.secrets, key) };
+      nsAt = Date.now();
+    }
+    const res = await suiteql({ ...nsCred, q, limit: 200 });
+    return res.items || [];
+  }
+
   function modelFor(spec) {
     if (!modelCache.has(spec)) {
       let m = null;
@@ -188,7 +205,7 @@ module.exports = function mountDory(app, deps) {
 
       const fastSpec = settings.model_fast || process.env.DORY_MODEL_FAST || DEFAULT_FAST;
       const strongSpec = settings.model_strong || process.env.DORY_MODEL_STRONG || DEFAULT_STRONG;
-      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), today: bounds.today };
+      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), netsuite: process.env.NETSUITE_ENC_KEY ? netsuiteQuery : null, today: bounds.today };
       let spec = fastSpec, tier = 'fast', out;
       const fast = modelFor(fastSpec);
       if (!fast) return res.status(503).json({ error: 'Dory is not set up yet: the model key is missing on the server.' });
