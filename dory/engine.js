@@ -34,7 +34,10 @@ async function answer({ model, system, systemPrefixChars = 0, history, ctx, maxR
   const steps = [];
   const usage = { input: 0, cached: 0, cacheWrite: 0, output: 0 };
   const sources = [];
-  let toolCalls = 0, denied = 0;
+  let toolCalls = 0, denied = 0, failed = 0;
+  // note_gap (dory/tools.js) writes here: what Dory could not answer, for Settings → Dory.
+  if (!Array.isArray(ctx.gaps)) ctx.gaps = [];
+  const gap = () => (ctx.gaps.length ? ctx.gaps.join(' | ').slice(0, 500) : null);
 
   for (let round = 0; round < maxRounds; round++) {
     // On the last round the tools are withheld so the model must answer.
@@ -45,22 +48,23 @@ async function answer({ model, system, systemPrefixChars = 0, history, ctx, maxR
     if (!calls.length) {
       const text = (r.text || '').trim() || FALLBACK;
       steps.push({ role: 'assistant', text });
-      return { text, sources: dedupeSources(sources), usage, steps, toolCalls, denied };
+      return { text, sources: dedupeSources(sources), usage, steps, toolCalls, denied, failed, gap: gap() };
     }
     const turn = { role: 'assistant', text: r.text || '', toolCalls: calls };
     messages.push(turn); steps.push(turn);
     const results = await Promise.all(calls.map(c => runTool(ctx, c.name, c.args)));
     calls.forEach((c, i) => {
       const res = results[i];
-      toolCalls++;
+      if (c.name !== 'note_gap') toolCalls++;
       if (res.denied) denied++;
+      if (res.failed) failed++;
       if (res.ok) sources.push(...res.sources);
       const msg = { role: 'tool', toolCallId: c.id, name: c.name, result: res.result };
       messages.push(msg); steps.push(msg);
     });
   }
   steps.push({ role: 'assistant', text: FALLBACK });
-  return { text: FALLBACK, sources: dedupeSources(sources), usage, steps, toolCalls, denied };
+  return { text: FALLBACK, sources: dedupeSources(sources), usage, steps, toolCalls, denied, failed: failed + 1, gap: gap() };
 }
 
 // Stored rows → the neutral history a model adapter replays. Keeps tool calls
