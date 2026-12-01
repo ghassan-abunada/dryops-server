@@ -677,8 +677,9 @@
 
   // ---------- Photo feed ----------
   // Feed: newest photo large, the twelve before it in a grid.
-  // Browsing (OK or Down on the remote, or a click): Left / Right step one photo, Up / Down one row; Back or OK leaves.
-  var PH = { browsing: false, sel: 0, idle: null };
+  // OK pauses the rotation, as on every screen, with nothing highlighted. Browsing starts with Down (or a click):
+  // Left / Right step one photo, Up / Down one row; Back or OK leaves it.
+  var PH = { browsing: false, sel: 0, idle: null, wasPaused: false };
   function renderPhotos() {
     var el = document.getElementById('screen-photos');
     if (!PHOTOS.length) { el.innerHTML = '<div class="empty">' + (HAS_DATA ? 'No photos yet today' : '') + '</div>'; TITLES.photos[1] = ''; if (current === 'photos') document.getElementById('subtitle').textContent = ''; return; }
@@ -698,11 +699,12 @@
     if (current === 'photos') document.getElementById('subtitle').textContent = sub;
   }
   function photoBrowse(on, at) {
+    if (on && !PH.browsing) PH.wasPaused = paused;   // leaving browsing puts the rotation back the way it was
     PH.browsing = on; PH.sel = on ? Math.max(0, Math.min(PHOTOS.length - 1, at || 0)) : 0;
     clearTimeout(PH.idle);
     if (on) PH.idle = setTimeout(function () { photoBrowse(false); }, 120000);   // an abandoned remote hands the board back
     renderPhotos();
-    setPaused(on);
+    setPaused(on ? true : PH.wasPaused);
   }
   function photoStep(d) { photoBrowse(true, (PH.sel + d + PHOTOS.length) % PHOTOS.length); }
   // Down / Up move one row (four photos); the grid turns to the next twelve when the selection leaves it.
@@ -812,7 +814,7 @@
   }
 
   function show(name, fromHash, dir) {
-    if (PH.browsing && name !== 'photos') { PH.browsing = false; PH.sel = 0; clearTimeout(PH.idle); paused = false; renderPhotos(); }
+    if (PH.browsing && name !== 'photos') { PH.browsing = false; PH.sel = 0; clearTimeout(PH.idle); paused = PH.wasPaused; renderPhotos(); }
     var from = current;
     if (dir == null) dir = ORDER.indexOf(name) >= ORDER.indexOf(from) ? 1 : -1;
     current = name;
@@ -864,7 +866,7 @@
     }
     if (e.key === 'ArrowRight') { step(1); e.preventDefault(); }
     else if (e.key === 'ArrowLeft') { step(-1); e.preventDefault(); }
-    else if (onPhotos && (e.key === 'Enter' || e.key === 'ArrowDown') && !(e.target && e.target.closest && e.target.closest('button'))) { photoBrowse(true, 0); e.preventDefault(); }
+    else if (onPhotos && e.key === 'ArrowDown') { photoBrowse(true, 0); e.preventDefault(); }   // OK only pauses here, as on every screen; Down starts browsing
     else if ((e.key === 'Enter' || e.key === ' ') && !(e.target && e.target.closest && e.target.closest('button'))) { setPaused(!paused); e.preventDefault(); }
   });
   window.addEventListener('hashchange', function () {
