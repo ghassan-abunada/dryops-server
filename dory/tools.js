@@ -82,6 +82,17 @@ const LOCATION_IDS = { type: 'array', items: { type: 'string' }, description: 'L
 
 const TOOLS = [
   {
+    name: 'note_gap',
+    perm: null,
+    description: 'Call this ONCE, before you reply, whenever you cannot answer all or part of what was asked because no tool covers it or the data is not there. It records the gap so the owner can add what is missing. Do not call it for a no-access refusal, an ambiguous name you are asking about, or an off-topic question.',
+    parameters: { type: 'object', properties: { what_was_asked: { type: 'string', description: 'The part you could not answer, in a few words.' }, what_is_missing: { type: 'string', description: 'What you would need: the data or the kind of lookup, in plain words.' } }, required: ['what_was_asked', 'what_is_missing'], additionalProperties: false },
+    async run(ctx, { what_was_asked, what_is_missing }) {
+      const asked = String(what_was_asked || '').trim().slice(0, 200), missing = String(what_is_missing || '').trim().slice(0, 300);
+      if (Array.isArray(ctx.gaps) && (asked || missing)) ctx.gaps.push(asked && missing ? `${asked}: ${missing}` : asked || missing);
+      return { data: { noted: true, next: 'Now answer the person: say plainly what you cannot do yet and give whatever you can.' } };
+    },
+  },
+  {
     name: 'find_locations',
     perm: null,
     description: 'List the company locations this person can see, optionally matching a name (e.g. "A1 Tulsa"). Use it to turn a location name into an id before any other tool.',
@@ -612,7 +623,7 @@ async function runTool(ctx, name, args) {
   } catch (err) {
     if (err instanceof ToolError) return { ok: false, result: JSON.stringify({ error: err.code, message: err.message }), sources: [] };
     console.error(`[dory] tool ${name} failed:`, err.message);
-    return { ok: false, result: JSON.stringify({ error: 'failed', message: 'That lookup failed. Tell the person it could not be read right now; do not make up a number.' }), sources: [] };
+    return { ok: false, failed: true, result: JSON.stringify({ error: 'failed', message: 'That lookup failed. Tell the person it could not be read right now; do not make up a number.' }), sources: [] };
   }
 }
 

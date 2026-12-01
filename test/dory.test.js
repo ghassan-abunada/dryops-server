@@ -70,6 +70,7 @@ test('an empty scope filters to nothing, never to everything', () => {
 
 // ── The deny matrix: every role × every tool ─────────────────────────────────
 const EXPECT = {
+  note_gap: ROLES,
   // tool: roles that may call it with the built-in defaults
   find_locations: ROLES,
   find_people: ROLES,
@@ -304,6 +305,38 @@ test('google_jobs_landed: weekly totals, rate, and the owner scope re-applied on
   assert.ok(db.calls.some(c => c.startsWith('rpc:google_lsa_conversion:') && c.includes(LOC_A) && c.includes('"p_weeks":2')));
   const m = fakeDb({ 'rpc:google_lsa_conversion_monthly': [{ period_start: '2026-11-01', is_current: false, location_id: LOC_A, location_name: 'A1 Dallas', true_leads: 51, jobs_from_google: 12 }] });
   assert.strictEqual(JSON.parse((await runTool(ctxFor(actorOf('admin'), m), 'google_jobs_landed', { period: 'month', periods: 2 })).result).periods[0].conversion_pct, 23.5);
+});
+
+test('note_gap is recorded with the answer and not counted as a lookup; a failed lookup is counted', async () => {
+  const model = scripted([
+    { text: '', toolCalls: [{ id: 'g', name: 'note_gap', args: { what_was_asked: 'jobs landed from Yelp', what_is_missing: 'no lookup by lead source' } }, { id: 'f', name: 'find_jobs', args: { query: 'abc' } }], usage },
+    { text: "I can't split landed jobs by lead source yet.", toolCalls: [], usage },
+  ]);
+  const db = fakeDb(); db.get = async () => { throw new Error('boom'); };
+  const out = await answer({ model, system: 'S', history: [{ role: 'user', text: 'x' }], ctx: ctxFor(actorOf('admin'), db) });
+  assert.strictEqual(out.gap, 'jobs landed from Yelp: no lookup by lead source');
+  assert.strictEqual(out.toolCalls, 1);
+  assert.strictEqual(out.failed, 1);
+  assert.match(model.seen[1].messages[2].result, /noted/);
+});
+
+test('needs a look: one item per question, reasons merged, old rows get their question from the thread', () => {
+  const { buildFlagged, questionsForAnswers } = require('../dory/review');
+  const q = questionsForAnswers([{ id: 'm2', thread_id: 't', seq: 9 }], [{ thread_id: 't', seq: 3, text: 'first' }, { thread_id: 't', seq: 8, text: 'Did it hit the bank?' }, { thread_id: 't', seq: 12, text: 'later' }]);
+  assert.strictEqual(q.get('m2'), 'Did it hit the bank?');
+  const items = buildFlagged({
+    usageRows: [
+      { id: 'u1', user_id: 'p1', thread_id: 't1', message_id: 'm1', question: 'Jobs from Yelp?', gap: 'no lookup', denied: 1, failed: 0, created_at: '2026-12-01T10:00:00Z' },
+      { id: 'u2', user_id: 'p2', thread_id: 't', message_id: 'm2', question: null, gap: null, denied: 0, failed: 0, reviewed_at: null, created_at: '2026-12-01T11:00:00Z' },
+      { id: 'u3', user_id: 'p1', thread_id: 't3', message_id: 'm3', question: 'ok', gap: null, denied: 0, failed: 0, created_at: '2026-12-01T12:00:00Z' },
+    ],
+    feedbackRows: [{ message_id: 'm2', user_id: 'p2', correction: 'It did, on the 18th', created_at: '2026-12-01T11:05:00Z' }, { message_id: 'mx', user_id: 'p3', correction: null, created_at: '2026-12-01T09:00:00Z' }],
+    questionOf: q, names: new Map([['p1', 'Gus'], ['p2', 'Tarik']]),
+  });
+  assert.deepStrictEqual(items.map(i => [i.usage_id, i.reasons, i.user_name]), [['u2', ['marked_wrong'], 'Tarik'], ['u1', ['gap', 'no_access'], 'Gus'], [null, ['marked_wrong'], 'Unknown']]);
+  assert.strictEqual(items[0].question, 'Did it hit the bank?');
+  assert.strictEqual(items[0].correction, 'It did, on the 18th');
+  assert.strictEqual(items[1].missing, 'no lookup');
 });
 
 // ── Budget ───────────────────────────────────────────────────────────────────

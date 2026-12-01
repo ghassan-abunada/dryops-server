@@ -29,6 +29,7 @@ const { mergeSettings, checkBudget } = require('./budget');
 const { buildSystem, PROMPT_VERSION } = require('./prompt');
 const { makeModel, costUsd } = require('./models');
 const { answer, historyFromRows } = require('./engine');
+const { buildFlagged, questionsForAnswers } = require('./review');
 
 const DEFAULT_FAST = 'anthropic:claude-haiku-5-5';
 const DEFAULT_STRONG = 'anthropic:claude-sonnet-5-5';
@@ -239,6 +240,7 @@ module.exports = function mountDory(app, deps) {
         user_id: actor.id, thread_id: threadId, message_id: finalRow && finalRow.id, model: spec, tier,
         input_tokens: out.usage.input + out.usage.cacheWrite, cached_tokens: out.usage.cached, output_tokens: out.usage.output,
         cost_usd: cost, heavy: false, tool_calls: out.toolCalls, denied: out.denied, prompt_version: PROMPT_VERSION,
+        question: text.slice(0, 300), gap: out.gap || null, failed: out.failed || 0,
       }).catch(err => console.error('[dory] usage insert', err.message));
       sbPatch('dory_threads', `id=eq.${threadId}`, { updated_at: new Date().toISOString() }).catch(() => {});
       maybeAlert(settings, usage.monthSpendUsd + cost, bounds).catch(() => {});
@@ -344,13 +346,57 @@ module.exports = function mountDory(app, deps) {
     } catch (err) { fail(res, err, 'feedback'); }
   });
 
+  // Open items for "Needs a look" (dory/review.js): flagged questions not yet
+  // marked looked at, newest first, capped at 200.
+  async function loadFlagged() {
+    const cols = 'id,user_id,thread_id,message_id,question,gap,denied,failed,reviewed_at,created_at';
+    const [usage, feedback] = await Promise.all([
+      sbGet(`dory_usage?reviewed_at=is.null&or=(gap.not.is.null,denied.gt.0,failed.gt.0)&select=${cols}&order=created_at.desc&limit=200`),
+      sbGet('dory_feedback?rating=eq.-1&reviewed_at=is.null&select=message_id,user_id,correction,created_at&order=created_at.desc&limit=200'),
+    ]);
+    const usageRows = (usage || []).slice();
+    const have = new Set(usageRows.map(u => u.message_id));
+    const fbIds = (feedback || []).map(f => f.message_id).filter(id => isUuid(id) && !have.has(id));
+    if (fbIds.length) usageRows.push(...((await sbGet(`dory_usage?message_id=in.(${fbIds.join(',')})&select=${cols}`)) || []));
+    // Rows saved before `question` was stored: find the question in the thread.
+    const need = [...new Set([...usageRows.filter(u => !u.question).map(u => u.message_id), ...fbIds].filter(isUuid))];
+    let questionOf = new Map();
+    if (need.length) {
+      const answers = (await sbGet(`dory_messages?id=in.(${need.join(',')})&select=id,thread_id,seq`)) || [];
+      const threads = [...new Set(answers.map(a => a.thread_id))];
+      const asked = threads.length ? (await sbGet(`dory_messages?thread_id=in.(${threads.join(',')})&role=eq.user&select=thread_id,seq,text&order=seq&limit=1000`)) || [] : [];
+      questionOf = questionsForAnswers(answers, asked);
+      const threadOf = new Map(answers.map(a => [a.id, a.thread_id]));
+      for (const f of feedback || []) f.thread_id = threadOf.get(f.message_id) || null;
+    }
+    const people = [...new Set([...usageRows.map(u => u.user_id), ...(feedback || []).map(f => f.user_id)].filter(isUuid))];
+    const names = people.length ? await sbGet(`profiles?select=id,full_name&id=in.(${people.join(',')})`) : [];
+    return buildFlagged({ usageRows, feedbackRows: feedback || [], questionOf, names: new Map((names || []).map(n => [n.id, n.full_name])) });
+  }
+
+  app.get('/dory/admin/flagged', withActor('manage_dory'), async (req, res) => {
+    try { res.json({ items: await loadFlagged() }); } catch (err) { fail(res, err, 'flagged'); }
+  });
+  // "Mark looked at": clears the question from the list.
+  app.post('/dory/admin/flagged/reviewed', withActor('manage_dory'), async (req, res) => {
+    try {
+      const { usage_id, message_id } = req.body || {};
+      if (!isUuid(usage_id) && !isUuid(message_id)) return res.status(400).json({ error: 'Nothing to mark' });
+      const now = new Date().toISOString();
+      if (isUuid(usage_id)) await sbPatch('dory_usage', `id=eq.${usage_id}`, { reviewed_at: now, reviewed_by: req.actor.id });
+      if (isUuid(message_id)) await sbPatch('dory_feedback', `message_id=eq.${message_id}&rating=eq.-1`, { reviewed_at: now });
+      res.json({ ok: true });
+    } catch (err) { fail(res, err, 'mark reviewed'); }
+  });
+
   // ── Admin (manage_dory) ────────────────────────────────────────────────────
   app.get('/dory/admin/overview', withActor('manage_dory'), async (req, res) => {
     try {
       const bounds = denverBounds();
-      const [rows, people] = await Promise.all([
+      const [rows, people, flagged] = await Promise.all([
         sbGet('dory_settings?select=*&limit=1'),
         serviceRpc('dory_usage_by_user', { p_month_start: bounds.monthStart }),
+        loadFlagged().catch(() => []),
       ]);
       const settings = mergeSettings(rows && rows[0]);
       const list = Array.isArray(people) ? people : [];
@@ -359,6 +405,8 @@ module.exports = function mountDory(app, deps) {
         month: bounds.month,
         month_spend_usd: list.reduce((s, r) => s + (Number(r.cost_usd) || 0), 0),
         month_questions: list.reduce((s, r) => s + (Number(r.questions) || 0), 0),
+        month_people: list.length,
+        flagged_open: flagged.length,
         people: list.slice(0, 100),
       });
     } catch (err) { fail(res, err, 'overview'); }
@@ -421,16 +469,20 @@ module.exports = function mountDory(app, deps) {
       const ids = [...new Set((rows || []).map(r => r.user_id))];
       const names = ids.length ? await sbGet(`profiles?select=id,full_name&id=in.(${ids.join(',')})`) : [];
       const by = new Map((names || []).map(n => [n.id, n.full_name]));
-      res.json({ threads: (rows || []).map(r => ({ ...r, user_name: by.get(r.user_id) || 'Unknown' })) });
+      const open = new Set((await loadFlagged().catch(() => [])).map(f => f.thread_id));
+      res.json({ threads: (rows || []).map(r => ({ ...r, user_name: by.get(r.user_id) || 'Unknown', flagged: open.has(r.id) })) });
     } catch (err) { fail(res, err, 'admin threads'); }
   });
   app.get('/dory/admin/threads/:id', withActor('manage_dory'), async (req, res) => {
     try {
       if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Not found' });
       const rows = await sbGet(`dory_messages?thread_id=eq.${req.params.id}&select=id,role,text,tool_calls,tool_name,sources,created_at&order=seq&limit=400`);
+      const ids = (rows || []).filter(m => m.role === 'assistant').map(m => m.id);
+      const fb = ids.length ? await sbGet(`dory_feedback?message_id=in.(${ids.join(',')})&select=message_id,rating,correction`) : [];
+      const rated = new Map((fb || []).map(f => [f.message_id, f]));
       console.log(`[dory] review: ${req.actor.name} opened thread ${req.params.id}`);
       res.json({
-        messages: shown(rows),
+        messages: shown((rows || []).map(m => ({ ...m, rating: rated.has(m.id) ? rated.get(m.id).rating : null }))).map(m => ({ ...m, correction: (rated.get(m.id) || {}).correction || null })),
         lookups: (rows || []).filter(m => m.role === 'tool').map(m => m.tool_name),
       });
     } catch (err) { fail(res, err, 'admin thread'); }
