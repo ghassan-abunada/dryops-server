@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { ROLE_DEFAULTS, ROLES, resolvePermissions, buildActor, can, scopeFor, locationFilter } = require('../dory/actor');
-const { TOOLS, toolsFor, runTool } = require('../dory/tools');
+const { TOOLS, toolsFor, runTool, surnameOf } = require('../dory/tools');
 const { mergeSettings, checkBudget } = require('../dory/budget');
 const { toAnthropic, fromAnthropic, toOpenAI, fromOpenAI, toGemini, fromGemini, costUsd, makeModel } = require('../dory/models');
 const { answer, historyFromRows, FALLBACK } = require('../dory/engine');
@@ -213,7 +213,7 @@ test('google_paid_leads: an owner with no locations in scope reads nothing', asy
   assert.match(svc.calls.find(p => p.startsWith('lsa_leads_located')), /00000000-0000-0000-0000-000000000000/);
 });
 
-const payJob = { id: LOC_A, name: 'Enna Holcomb (DAL - MIT)', number: '36726', status: 'Pending Payment', location_id: LOC_A };
+const payJob = { id: LOC_A, name: 'Enna Holcomb (DAL - MIT)', number: '36726', status: 'Pending Payment', location_id: LOC_A, client_name: 'Enna Holcomb1 (DAL)' };
 function payCtx(actor, nsRows) {
   const db = fakeDb({ jobs: [payJob], payments: [{ amount: 22977.65, jn_created: '2026-11-16T19:00:00+00:00' }], locations: [{ id: LOC_A, name: 'A1 Dallas' }] });
   const svc = fakeDb({ netsuite_subsidiary_map: [{ subsidiary_id: 7, subsidiary_name: 'A1 Dallas LLC' }] });
@@ -251,6 +251,27 @@ test('payment lookups refuse a job outside the asker\'s locations and never quer
   assert.match((await runTool(ctx, 'check_payment_in_bank', { job_id: LOC_A })).result, /not_found/);
   assert.match((await runTool(ctx, 'job_payments', { job_id: LOC_A })).result, /not_found/);
   assert.strictEqual(queries.length, 0);
+});
+
+test('check_payment_in_bank: no exact amount → searches NetSuite by the customer surname, and survives one search failing', async () => {
+  assert.strictEqual(surnameOf('Enna Holcomb1 (DAL)'), 'HOLCOMB');
+  assert.strictEqual(surnameOf("O'Brien; DROP TABLE x (MIT)"), 'TABLE');
+  assert.strictEqual(surnameOf(''), null);
+  const { ctx, queries } = payCtx(actorOf('admin'), (q) => {
+    if (q.includes('ABS(tal.amount)')) return [];
+    if (q.includes('FROM customer')) throw new Error('Invalid search');
+    return [{ id: 77, tranid: 'DEP90', type: 'Deposit', d: '2026-11-19', memo: 'Holcomb ins check', account: '1000 Chase Operating', accttype: 'Bank', amount: 22900 }];
+  });
+  const d = JSON.parse((await runTool(ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
+  assert.strictEqual(d.payments[0].status, 'not_found_in_netsuite');
+  const n = d.netsuite_entries_by_customer_name;
+  assert.strictEqual(n.searched_for, 'HOLCOMB');
+  assert.deepStrictEqual(n.could_not_search, ['customer']);
+  assert.strictEqual(n.lines[0].amount, 22900);
+  assert.strictEqual(n.from, '2026-10-17');
+  assert.ok(queries.some(q => q.includes("LIKE '%HOLCOMB%'")));
+  const none = payCtx(actorOf('admin'), () => []);
+  assert.match(JSON.parse((await runTool(none.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result).netsuite_entries_by_customer_name.note, /no entry mentioning HOLCOMB/);
 });
 
 test('job_payments totals what JobNimbus recorded', async () => {
