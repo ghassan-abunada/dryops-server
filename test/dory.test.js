@@ -83,6 +83,7 @@ const EXPECT = {
   card_spend: ['admin', 'owner', 'executive', 'expansion_manager'],
   count_calls: ['admin', 'executive', 'expansion_manager'],
   google_paid_leads: ['admin', 'owner', 'executive', 'expansion_manager'],
+  google_jobs_landed: ['admin', 'owner', 'executive', 'expansion_manager'],
   job_payments: ['admin', 'owner', 'executive', 'expansion_manager'],
   check_payment_in_bank: ['admin', 'owner', 'executive', 'expansion_manager'],
 };
@@ -257,6 +258,31 @@ test('job_payments totals what JobNimbus recorded', async () => {
   const d = JSON.parse((await runTool(ctx, 'job_payments', { job_id: LOC_A })).result);
   assert.strictEqual(d.payments_total, 22977.65);
   assert.strictEqual(d.payments[0].date, '2026-11-16');
+});
+
+test('conversion_by_month: totals come first and survive a company-wide list', async () => {
+  const rows = [];
+  for (let i = 0; i < 150; i++) rows.push({ month: '2026-11-01', location_id: `loc-${i}`, location_name: `A Very Long Location Name Number ${i} of Somewhere`, leads: 10, landed: 4, invoiced: 1000.5, collected: 900, calls: 3 });
+  const r = await runTool(ctxFor(actorOf('admin'), fakeDb({ 'rpc:exec_monthly_trends': rows })), 'conversion_by_month', { months: 1 });
+  const d = JSON.parse(r.result);
+  assert.deepStrictEqual(d.combined, { leads: 1500, landed: 600, conversion_pct: 40 });
+  assert.strictEqual(d.per_month[0].landed, 600);
+  assert.strictEqual(d.per_month[0].locations, 150);
+  assert.strictEqual(d.rows.length + d.rows_not_shown, 150);
+});
+
+test('google_jobs_landed: weekly totals, rate, and the owner scope re-applied on the rows', async () => {
+  const rows = [
+    { week_start: '2026-11-23', is_current: false, location_id: LOC_A, location_name: 'A1 Dallas', true_leads: 10, jobs_from_google: 4 },
+    { week_start: '2026-11-23', is_current: false, location_id: LOC_B, location_name: 'Other', true_leads: 50, jobs_from_google: 40 },
+    { week_start: '2026-11-30', is_current: true, location_id: LOC_A, location_name: 'A1 Dallas', true_leads: 2, jobs_from_google: 0 },
+  ];
+  const db = fakeDb({ 'rpc:google_lsa_conversion': rows });
+  const d = JSON.parse((await runTool(ctxFor(actorOf('owner'), db), 'google_jobs_landed', { period: 'week', periods: 2 })).result);
+  assert.deepStrictEqual(d.periods.map(p => [p.starts, p.in_progress, p.paid_leads, p.jobs_from_google, p.conversion_pct]), [['2026-11-30', true, 2, 0, 0], ['2026-11-23', false, 10, 4, 40]]);
+  assert.ok(db.calls.some(c => c.startsWith('rpc:google_lsa_conversion:') && c.includes(LOC_A) && c.includes('"p_weeks":2')));
+  const m = fakeDb({ 'rpc:google_lsa_conversion_monthly': [{ period_start: '2026-11-01', is_current: false, location_id: LOC_A, location_name: 'A1 Dallas', true_leads: 51, jobs_from_google: 12 }] });
+  assert.strictEqual(JSON.parse((await runTool(ctxFor(actorOf('admin'), m), 'google_jobs_landed', { period: 'month', periods: 2 })).result).periods[0].conversion_pct, 23.5);
 });
 
 // ── Budget ───────────────────────────────────────────────────────────────────
