@@ -1,0 +1,486 @@
+// Dory: access rules, tools, budget, model wire shapes and the answer loop.
+// Run: npm test
+const test = require('node:test');
+const assert = require('node:assert');
+const { ROLE_DEFAULTS, ROLES, resolvePermissions, buildActor, can, scopeFor, locationFilter } = require('../dory/actor');
+const { TOOLS, toolsFor, runTool, surnameOf } = require('../dory/tools');
+const { mergeSettings, checkBudget } = require('../dory/budget');
+const { toAnthropic, fromAnthropic, toOpenAI, fromOpenAI, toGemini, fromGemini, costUsd, makeModel } = require('../dory/models');
+const { answer, historyFromRows, FALLBACK } = require('../dory/engine');
+const { buildSystem } = require('../dory/prompt');
+const { denverBounds } = require('../dory');
+
+const LOC_A = '11111111-1111-1111-1111-111111111111';
+const LOC_B = '22222222-2222-2222-2222-222222222222';
+const profile = (role, extra = {}) => ({ id: `id-${role}`, role, full_name: `Test ${role}`, location_ids: [LOC_A], ...extra });
+const actorOf = (role, extra) => buildActor(profile(role, extra));
+
+// A database double that records every path and answers from a table.
+function fakeDb(answers = {}) {
+  const calls = [];
+  const reply = (key, path) => { calls.push(path); const a = Object.entries(answers).find(([k]) => path.startsWith(k)); return a ? a[1] : []; };
+  return {
+    calls,
+    get: async (p) => reply('get', p),
+    getAll: async (p) => reply('getAll', p),
+    count: async (p) => { calls.push(p); return 7; },
+    rpc: async (fn, args) => { calls.push(`rpc:${fn}:${JSON.stringify(args)}`); return answers[`rpc:${fn}`] || []; },
+  };
+}
+const ctxFor = (actor, db = fakeDb(), svc = fakeDb()) => ({ actor, db, svc, today: '2026-12-01' });
+
+// ── Permissions ───────────────────────────────────────────────────────────────
+test('permission defaults match the app fixture and cover every role', () => {
+  assert.deepStrictEqual(ROLES, ['admin', 'owner', 'executive', 'expansion_manager', 'technician', 'technician_2']);
+  for (const r of ROLES) assert.strictEqual(ROLE_DEFAULTS[r].use_dory, true);
+  assert.strictEqual(ROLE_DEFAULTS.admin.manage_dory, true);
+  assert.strictEqual(ROLE_DEFAULTS.owner.manage_dory, false);
+});
+
+test('a custom role\'s switches override the base role, and can never grant commissions', () => {
+  const p = resolvePermissions('owner', { view_financials: false, view_messages: false, view_commissions: true });
+  assert.strictEqual(p.view_financials, false);
+  assert.strictEqual(p.view_messages, false);
+  assert.strictEqual(p.view_commissions, false);
+  assert.strictEqual(p.view_jobs, true);
+});
+
+test('referral partners, unknown roles and demo logins get no actor', () => {
+  assert.strictEqual(buildActor(profile('lead_source')), null);
+  assert.strictEqual(buildActor(profile('nonsense')), null);
+  assert.strictEqual(buildActor(profile('owner', { is_demo: true })), null);
+  assert.strictEqual(buildActor(null), null);
+});
+
+test('owners are held to their own locations; admins and executives are company-wide', () => {
+  const owner = actorOf('owner');
+  assert.deepStrictEqual(scopeFor(owner), { ids: [LOC_A], dropped: [] });
+  assert.deepStrictEqual(scopeFor(owner, [LOC_A, LOC_B]), { ids: [LOC_A], dropped: [LOC_B] });
+  assert.deepStrictEqual(scopeFor(owner, [LOC_B]), { ids: [], dropped: [LOC_B] });
+  assert.strictEqual(scopeFor(actorOf('admin')).all, true);
+  assert.strictEqual(scopeFor(actorOf('executive')).all, true);
+  assert.deepStrictEqual(scopeFor(actorOf('admin'), [LOC_B]).ids, [LOC_B]);
+});
+
+test('an empty scope filters to nothing, never to everything', () => {
+  assert.strictEqual(locationFilter('location_id', { all: true }), '');
+  assert.match(locationFilter('location_id', { ids: [] }), /in\.\("00000000-0000-0000-0000-000000000000"\)/);
+  assert.match(locationFilter('location_id', { ids: [LOC_A] }), new RegExp(`in\\.\\("${LOC_A}"\\)`));
+});
+
+// ── The deny matrix: every role × every tool ─────────────────────────────────
+const EXPECT = {
+  note_gap: ROLES,
+  // tool: roles that may call it with the built-in defaults
+  find_locations: ROLES,
+  find_people: ROLES,
+  find_jobs: ['admin', 'owner', 'expansion_manager', 'technician', 'technician_2'],
+  count_jobs: ['admin', 'owner', 'expansion_manager', 'technician', 'technician_2'],
+  get_job: ['admin', 'owner', 'expansion_manager', 'technician', 'technician_2'],
+  list_visits: ['admin', 'owner', 'technician', 'technician_2'],
+  count_photos: ['admin', 'owner', 'expansion_manager', 'technician', 'technician_2'],
+  conversion_by_month: ['admin', 'owner', 'executive', 'expansion_manager'],
+  cash_flow: ['admin', 'owner', 'executive', 'expansion_manager'],
+  card_spend: ['admin', 'owner', 'executive', 'expansion_manager'],
+  count_calls: ['admin', 'executive', 'expansion_manager'],
+  google_paid_leads: ['admin', 'owner', 'executive', 'expansion_manager'],
+  google_jobs_landed: ['admin', 'owner', 'executive', 'expansion_manager'],
+  job_payments: ['admin', 'owner', 'executive', 'expansion_manager'],
+  check_payment_in_bank: ['admin', 'owner', 'executive', 'expansion_manager'],
+};
+
+test('every tool is in the matrix', () => {
+  assert.deepStrictEqual(TOOLS.map(t => t.name).sort(), Object.keys(EXPECT).sort());
+});
+
+for (const tool of Object.keys(EXPECT)) {
+  for (const role of ROLES) {
+    const allowed = EXPECT[tool].includes(role);
+    test(`${role} ${allowed ? 'may' : 'may NOT'} call ${tool}`, async () => {
+      const actor = actorOf(role);
+      assert.strictEqual(toolsFor(actor).some(t => t.name === tool), allowed, 'what the model is shown');
+      const db = fakeDb();
+      const r = await runTool(ctxFor(actor, db), tool, { query: 'ab', from: '2026-12-01', to: '2026-12-01', months: 3, month: '2026-11', from_month: '2026-11', to_month: '2026-11', job_id: LOC_A });
+      if (allowed) assert.notStrictEqual(r.denied, true);
+      else {
+        assert.strictEqual(r.denied, true);
+        assert.match(r.result, /no_access/);
+        assert.strictEqual(db.calls.length, 0, 'a denied tool must not touch the database');
+      }
+    });
+  }
+}
+
+test('a custom role with Financials off loses the money tools even on the owner tier', async () => {
+  const pm = actorOf('owner', { app_roles: { permissions: { view_financials: false } } });
+  assert.strictEqual(toolsFor(pm).some(t => t.name === 'cash_flow'), false);
+  const r = await runTool(ctxFor(pm), 'cash_flow', { from_month: '2026-11', to_month: '2026-11' });
+  assert.strictEqual(r.denied, true);
+});
+
+test('a model that calls a tool it was never shown is still refused', async () => {
+  const r = await runTool(ctxFor(actorOf('technician')), 'card_spend', { month: '2026-11' });
+  assert.strictEqual(r.denied, true);
+});
+
+// ── Location scoping inside the tools ────────────────────────────────────────
+test('find_jobs adds the owner\'s location filter and none for an admin', async () => {
+  const dbO = fakeDb(); await runTool(ctxFor(actorOf('owner'), dbO), 'find_jobs', { query: 'Mark Sanchez' });
+  assert.ok(dbO.calls.some(p => p.startsWith('jobs?') && p.includes(`location_id=in.("${LOC_A}")`)));
+  const dbA = fakeDb(); await runTool(ctxFor(actorOf('admin'), dbA), 'find_jobs', { query: 'Mark Sanchez' });
+  assert.ok(dbA.calls.some(p => p.startsWith('jobs?') && !p.includes('location_id=in.')));
+});
+
+test('an owner asking about another location gets nothing from it', async () => {
+  const db = fakeDb();
+  await runTool(ctxFor(actorOf('owner'), db), 'count_jobs', { statuses: ['In Progress'], location_ids: [LOC_B] });
+  const path = db.calls.find(p => p.startsWith('jobs?'));
+  assert.match(path, /00000000-0000-0000-0000-000000000000/);
+  assert.ok(!path.includes(LOC_B));
+});
+
+test('search text cannot break out of the filter', async () => {
+  const db = fakeDb();
+  await runTool(ctxFor(actorOf('admin'), db), 'find_jobs', { query: 'x),location_id.neq.(1' });
+  const path = decodeURIComponent(db.calls.find(p => p.startsWith('jobs?')));
+  assert.ok(!/neq\.\(/.test(path));
+});
+
+test('get_job hides a job outside the asker\'s locations', async () => {
+  const db = fakeDb({ get: [{ id: LOC_A, name: 'Hotel', location_id: LOC_B }] });
+  const r = await runTool(ctxFor(actorOf('owner'), db), 'get_job', { job_id: LOC_A });
+  assert.match(r.result, /not_found/);
+});
+
+test('a technician only ever lists their own visits', async () => {
+  const db = fakeDb();
+  const tech = actorOf('technician');
+  await runTool(ctxFor(tech, db), 'list_visits', { from: '2026-12-01', to: '2026-12-02', person_id: LOC_B });
+  const path = db.calls.find(p => p.startsWith('inspections?'));
+  assert.ok(path.includes(`assigned_to_ids=cs.{${tech.id}}`));
+  assert.ok(!path.includes(LOC_B));
+});
+
+test('conversion_by_month drops other locations\' rows for an owner and computes the rate', async () => {
+  const rows = [
+    { month: '2026-11-01', location_id: LOC_A, location_name: 'A1 Tulsa', leads: 40, landed: 10, invoiced: 0, collected: 0, calls: 0 },
+    { month: '2026-11-01', location_id: LOC_B, location_name: 'Other', leads: 100, landed: 90, invoiced: 0, collected: 0, calls: 0 },
+  ];
+  const r = await runTool(ctxFor(actorOf('owner'), fakeDb({ 'rpc:exec_monthly_trends': rows })), 'conversion_by_month', { months: 3 });
+  const data = JSON.parse(r.result);
+  assert.strictEqual(data.rows.length, 1);
+  assert.strictEqual(data.rows[0].conversion_pct, 25);
+  assert.strictEqual(data.combined.leads, 40);
+});
+
+test('card_spend asks which cardholder when the name is ambiguous', async () => {
+  const db = fakeDb({
+    'rpc:financial_locations': [{ subsidiary_id: 3, subsidiary_name: 'A1 Tulsa LLC', location_ids: [LOC_A] }],
+    'rpc:card_cardholders': [{ cardholder: 'Caleb Stone', spend: 10 }, { cardholder: 'Caleb Reed', spend: 20 }],
+  });
+  const r = await runTool(ctxFor(actorOf('owner'), db), 'card_spend', { month: '2026-11', cardholder: 'caleb' });
+  assert.deepStrictEqual(JSON.parse(r.result).matches, ['Caleb Stone', 'Caleb Reed']);
+});
+
+test('a tool failure never throws and never invents data', async () => {
+  const db = fakeDb(); db.get = async () => { throw new Error('boom'); };
+  const r = await runTool(ctxFor(actorOf('admin'), db), 'find_jobs', { query: 'abc' });
+  assert.strictEqual(r.ok, false);
+  assert.match(r.result, /failed/);
+});
+
+test('google_paid_leads: charged minus credited / in review, cost per paid lead, owner scoped on the service read', async () => {
+  const leads = [
+    { google_lead_id: 'a', account_id: '950', location_id: LOC_A, lead_type: 'PHONE_CALL', charged: true },
+    { google_lead_id: 'b', account_id: '950', location_id: LOC_A, lead_type: 'MESSAGE', charged: true },
+    { google_lead_id: 'c', account_id: '950', location_id: LOC_A, lead_type: 'PHONE_CALL', charged: true },
+    { google_lead_id: 'd', account_id: '950', location_id: LOC_A, lead_type: 'PHONE_CALL', charged: false },
+  ];
+  const svc = fakeDb({ getAll: [] });
+  svc.getAll = async (p) => { svc.calls.push(p); return p.startsWith('lsa_leads_located') ? leads : p.startsWith('lsa_leads?') ? [{ google_lead_id: 'c' }] : [{ account_id: '950', cost_micros: 300000000 }, { account_id: '950', cost_micros: 100000000 }]; };
+  const db = fakeDb({ locations: [{ id: LOC_A, name: 'A1 Dallas' }] });
+  const r = await runTool(ctxFor(actorOf('owner'), db, svc), 'google_paid_leads', { from: '2026-11-01', to: '2026-11-30', location_ids: [LOC_A, LOC_B] });
+  const d = JSON.parse(r.result);
+  assert.deepStrictEqual(d.total, { leads: 4, paid_leads: 2, paid_calls: 1, paid_messages: 1, google_cost: 400, cost_per_paid_lead: 200 });
+  assert.strictEqual(d.per_location[0].location, 'A1 Dallas');
+  const path = svc.calls.find(p => p.startsWith('lsa_leads_located'));
+  assert.ok(path.includes(`location_id=in.("${LOC_A}")`) && !path.includes(LOC_B));
+  assert.ok(svc.calls.some(p => p.startsWith('lsa_campaign_daily') && p.includes('channel_type=neq.SEARCH')));
+});
+
+test('google_paid_leads: an owner with no locations in scope reads nothing', async () => {
+  const svc = fakeDb();
+  await runTool(ctxFor(actorOf('owner'), fakeDb(), svc), 'google_paid_leads', { from: '2026-11-01', to: '2026-11-30', location_ids: [LOC_B] });
+  assert.match(svc.calls.find(p => p.startsWith('lsa_leads_located')), /00000000-0000-0000-0000-000000000000/);
+});
+
+const payJob = { id: LOC_A, name: 'Enna Holcomb (DAL - MIT)', number: '36726', status: 'Pending Payment', location_id: LOC_A, client_name: 'Enna Holcomb1 (DAL)' };
+function payCtx(actor, nsRows) {
+  const db = fakeDb({ jobs: [payJob], payments: [{ amount: 22977.65, jn_created: '2026-11-16T19:00:00+00:00' }], locations: [{ id: LOC_A, name: 'A1 Dallas' }] });
+  const svc = fakeDb({ netsuite_subsidiary_map: [{ subsidiary_id: 7, subsidiary_name: 'A1 Dallas LLC' }] });
+  const queries = [];
+  const ctx = ctxFor(actor, db, svc);
+  ctx.netsuite = async (q) => { queries.push(q); return nsRows(q, queries.length); };
+  return { ctx, queries };
+}
+
+test('check_payment_in_bank: a bank line for the exact amount means it is in the bank', async () => {
+  const { ctx, queries } = payCtx(actorOf('owner'), () => [{ id: 9, tranid: 'DEP12', type: 'Deposit', d: '2026-11-18', account: '1000 Chase Operating', accttype: 'Bank', amount: 22977.65 }]);
+  const d = JSON.parse((await runTool(ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
+  assert.strictEqual(d.payments[0].status, 'in_bank');
+  assert.strictEqual(d.payments[0].bank_lines[0].date, '2026-11-18');
+  assert.match(queries[0], /tl\.subsidiary IN \(7\) AND ABS\(tal\.amount\) = 22977\.65 AND t\.trandate >= TO_DATE\('2026-11-09'/);
+  assert.match(queries[0], /<= TO_DATE\('2026-12-31'/);
+});
+
+test('check_payment_in_bank: a batched deposit is followed to its bank line; undeposited and missing are told apart', async () => {
+  const batched = payCtx(actorOf('admin'), (q, n) => n === 1
+    ? [{ id: 44, type: 'Deposit', d: '2026-11-20', account: '1499 Undeposited Funds', accttype: 'OthCurrAsset', amount: -22977.65 }]
+    : [{ id: 44, type: 'Deposit', d: '2026-11-20', account: '1000 Chase Operating', accttype: 'Bank', amount: 61200 }]);
+  const b = JSON.parse((await runTool(batched.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
+  assert.strictEqual(b.payments[0].status, 'in_a_bank_deposit_with_other_payments');
+  assert.strictEqual(b.payments[0].deposits[0].amount, 61200);
+  assert.match(batched.queries[1], /t\.id IN \(44\)/);
+  const held = payCtx(actorOf('admin'), () => [{ id: 5, type: 'CustPymt', d: '2026-11-16', account: '1499 Undeposited Funds', accttype: 'OthCurrAsset', amount: 22977.65 }]);
+  assert.strictEqual(JSON.parse((await runTool(held.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result).payments[0].status, 'recorded_in_netsuite_not_deposited');
+  const none = payCtx(actorOf('admin'), () => []);
+  assert.strictEqual(JSON.parse((await runTool(none.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result).payments[0].status, 'not_found_in_netsuite');
+});
+
+test('payment lookups refuse a job outside the asker\'s locations and never query NetSuite for it', async () => {
+  const { ctx, queries } = payCtx(actorOf('owner', { location_ids: [LOC_B] }), () => []);
+  assert.match((await runTool(ctx, 'check_payment_in_bank', { job_id: LOC_A })).result, /not_found/);
+  assert.match((await runTool(ctx, 'job_payments', { job_id: LOC_A })).result, /not_found/);
+  assert.strictEqual(queries.length, 0);
+});
+
+test('check_payment_in_bank: no exact amount → searches NetSuite by the customer surname, and survives one search failing', async () => {
+  assert.strictEqual(surnameOf('Enna Holcomb1 (DAL)'), 'HOLCOMB');
+  assert.strictEqual(surnameOf("O'Brien; DROP TABLE x (MIT)"), 'TABLE');
+  assert.strictEqual(surnameOf(''), null);
+  const { ctx, queries } = payCtx(actorOf('admin'), (q) => {
+    if (q.includes('ABS(tal.amount)')) return [];
+    if (q.includes('FROM customer')) throw new Error('Invalid search');
+    return [{ id: 77, tranid: 'DEP90', type: 'Deposit', d: '2026-11-19', memo: 'Holcomb ins check', account: '1000 Chase Operating', accttype: 'Bank', amount: 22900 }];
+  });
+  const d = JSON.parse((await runTool(ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
+  assert.strictEqual(d.payments[0].status, 'not_found_in_netsuite');
+  const n = d.netsuite_entries_by_customer_name;
+  assert.strictEqual(n.searched_for, 'HOLCOMB');
+  assert.deepStrictEqual(n.could_not_search, ['customer']);
+  assert.strictEqual(n.lines[0].amount, 22900);
+  assert.strictEqual(n.from, '2026-10-17');
+  assert.ok(queries.some(q => q.includes("LIKE '%HOLCOMB%'")));
+  const none = payCtx(actorOf('admin'), () => []);
+  assert.match(JSON.parse((await runTool(none.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result).netsuite_entries_by_customer_name.note, /no entry mentioning HOLCOMB/);
+});
+
+test('job_payments totals what JobNimbus recorded', async () => {
+  const { ctx } = payCtx(actorOf('owner'), () => []);
+  const d = JSON.parse((await runTool(ctx, 'job_payments', { job_id: LOC_A })).result);
+  assert.strictEqual(d.payments_total, 22977.65);
+  assert.strictEqual(d.payments[0].date, '2026-11-16');
+});
+
+test('conversion_by_month: totals come first and survive a company-wide list', async () => {
+  const rows = [];
+  for (let i = 0; i < 150; i++) rows.push({ month: '2026-11-01', location_id: `loc-${i}`, location_name: `A Very Long Location Name Number ${i} of Somewhere`, leads: 10, landed: 4, invoiced: 1000.5, collected: 900, calls: 3 });
+  const r = await runTool(ctxFor(actorOf('admin'), fakeDb({ 'rpc:exec_monthly_trends': rows })), 'conversion_by_month', { months: 1 });
+  const d = JSON.parse(r.result);
+  assert.deepStrictEqual(d.combined, { leads: 1500, landed: 600, conversion_pct: 40 });
+  assert.strictEqual(d.per_month[0].landed, 600);
+  assert.strictEqual(d.per_month[0].locations, 150);
+  assert.strictEqual(d.rows.length + d.rows_not_shown, 150);
+});
+
+test('google_jobs_landed: weekly totals, rate, and the owner scope re-applied on the rows', async () => {
+  const rows = [
+    { week_start: '2026-11-23', is_current: false, location_id: LOC_A, location_name: 'A1 Dallas', true_leads: 10, jobs_from_google: 4 },
+    { week_start: '2026-11-23', is_current: false, location_id: LOC_B, location_name: 'Other', true_leads: 50, jobs_from_google: 40 },
+    { week_start: '2026-11-30', is_current: true, location_id: LOC_A, location_name: 'A1 Dallas', true_leads: 2, jobs_from_google: 0 },
+  ];
+  const db = fakeDb({ 'rpc:google_lsa_conversion': rows });
+  const d = JSON.parse((await runTool(ctxFor(actorOf('owner'), db), 'google_jobs_landed', { period: 'week', periods: 2 })).result);
+  assert.deepStrictEqual(d.periods.map(p => [p.starts, p.in_progress, p.paid_leads, p.jobs_from_google, p.conversion_pct]), [['2026-11-30', true, 2, 0, 0], ['2026-11-23', false, 10, 4, 40]]);
+  assert.ok(db.calls.some(c => c.startsWith('rpc:google_lsa_conversion:') && c.includes(LOC_A) && c.includes('"p_weeks":2')));
+  const m = fakeDb({ 'rpc:google_lsa_conversion_monthly': [{ period_start: '2026-11-01', is_current: false, location_id: LOC_A, location_name: 'A1 Dallas', true_leads: 51, jobs_from_google: 12 }] });
+  assert.strictEqual(JSON.parse((await runTool(ctxFor(actorOf('admin'), m), 'google_jobs_landed', { period: 'month', periods: 2 })).result).periods[0].conversion_pct, 23.5);
+});
+
+test('note_gap is recorded with the answer and not counted as a lookup; a failed lookup is counted', async () => {
+  const model = scripted([
+    { text: '', toolCalls: [{ id: 'g', name: 'note_gap', args: { what_was_asked: 'jobs landed from Yelp', what_is_missing: 'no lookup by lead source' } }, { id: 'f', name: 'find_jobs', args: { query: 'abc' } }], usage },
+    { text: "I can't split landed jobs by lead source yet.", toolCalls: [], usage },
+  ]);
+  const db = fakeDb(); db.get = async () => { throw new Error('boom'); };
+  const out = await answer({ model, system: 'S', history: [{ role: 'user', text: 'x' }], ctx: ctxFor(actorOf('admin'), db) });
+  assert.strictEqual(out.gap, 'jobs landed from Yelp: no lookup by lead source');
+  assert.strictEqual(out.toolCalls, 1);
+  assert.strictEqual(out.failed, 1);
+  assert.match(model.seen[1].messages[2].result, /noted/);
+});
+
+test('needs a look: one item per question, reasons merged, old rows get their question from the thread', () => {
+  const { buildFlagged, questionsForAnswers } = require('../dory/review');
+  const q = questionsForAnswers([{ id: 'm2', thread_id: 't', seq: 9 }], [{ thread_id: 't', seq: 3, text: 'first' }, { thread_id: 't', seq: 8, text: 'Did it hit the bank?' }, { thread_id: 't', seq: 12, text: 'later' }]);
+  assert.strictEqual(q.get('m2'), 'Did it hit the bank?');
+  const items = buildFlagged({
+    usageRows: [
+      { id: 'u1', user_id: 'p1', thread_id: 't1', message_id: 'm1', question: 'Jobs from Yelp?', gap: 'no lookup', denied: 1, failed: 0, created_at: '2026-12-01T10:00:00Z' },
+      { id: 'u2', user_id: 'p2', thread_id: 't', message_id: 'm2', question: null, gap: null, denied: 0, failed: 0, reviewed_at: null, created_at: '2026-12-01T11:00:00Z' },
+      { id: 'u3', user_id: 'p1', thread_id: 't3', message_id: 'm3', question: 'ok', gap: null, denied: 0, failed: 0, created_at: '2026-12-01T12:00:00Z' },
+    ],
+    feedbackRows: [{ message_id: 'm2', user_id: 'p2', correction: 'It did, on the 18th', created_at: '2026-12-01T11:05:00Z' }, { message_id: 'mx', user_id: 'p3', correction: null, created_at: '2026-12-01T09:00:00Z' }],
+    questionOf: q, names: new Map([['p1', 'Gus'], ['p2', 'Tarik']]),
+  });
+  assert.deepStrictEqual(items.map(i => [i.usage_id, i.reasons, i.user_name]), [['u2', ['marked_wrong'], 'Tarik'], ['u1', ['gap', 'no_access'], 'Gus'], [null, ['marked_wrong'], 'Unknown']]);
+  assert.strictEqual(items[0].question, 'Did it hit the bank?');
+  assert.strictEqual(items[0].correction, 'It did, on the 18th');
+  assert.strictEqual(items[1].missing, 'no lookup');
+});
+
+// ── Budget ───────────────────────────────────────────────────────────────────
+test('daily cap, monthly budget and heavy-task rules', () => {
+  const s = mergeSettings(null);
+  assert.strictEqual(checkBudget(s, 'technician', { questionsToday: 29, monthSpendUsd: 0 }).allowed, true);
+  const capped = checkBudget(s, 'technician', { questionsToday: 30, monthSpendUsd: 0 });
+  assert.strictEqual(capped.allowed, false); assert.strictEqual(capped.reason, 'daily_cap');
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 30, monthSpendUsd: 0 }).allowed, true);
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 1, monthSpendUsd: 240 }).alert, true);
+  const over = checkBudget(s, 'owner', { questionsToday: 1, monthSpendUsd: 300 });
+  assert.strictEqual(over.allowed, true); assert.strictEqual(over.tier, 'cheap_only');
+  assert.strictEqual(checkBudget(s, 'technician', { questionsToday: 0 }, { heavy: true }).reason, 'heavy_role');
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 5 }, { heavy: true }).reason, 'heavy_quota');
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 0, monthSpendUsd: 301 }, { heavy: true }).reason, 'budget');
+  assert.strictEqual(checkBudget(mergeSettings({ enabled: false }), 'admin', {}).reason, 'off');
+  assert.strictEqual(mergeSettings({ daily_caps: { technician: 5 } }).daily_caps.owner, 200);
+});
+
+test('cost: fresh, cached and output tokens priced separately; unknown models err high', () => {
+  assert.ok(Math.abs(costUsd('claude-haiku-5-5', { input: 8000, cached: 22000, output: 1200 }) - 0.00162) < 1e-6);
+  assert.ok(costUsd('some-new-model', { input: 1e6 }) >= 2);
+});
+
+// ── Model wire shapes ────────────────────────────────────────────────────────
+const convo = [
+  { role: 'user', text: 'How many jobs in progress?' },
+  { role: 'assistant', text: '', toolCalls: [{ id: 't1', name: 'count_jobs', args: { statuses: ['In Progress'] } }, { id: 't2', name: 'find_locations', args: {} }] },
+  { role: 'tool', toolCallId: 't1', name: 'count_jobs', result: '{"count":7}' },
+  { role: 'tool', toolCallId: 't2', name: 'find_locations', result: '{"locations":[]}' },
+];
+const toolDefs = [{ name: 'count_jobs', description: 'Count jobs', parameters: { type: 'object', properties: {} } }];
+
+test('anthropic: tool results share one user message; the shared prompt prefix is the cached block', () => {
+  const a = toAnthropic({ system: 'SHAREDperson', systemPrefixChars: 6, messages: convo, tools: toolDefs });
+  assert.deepStrictEqual(a.system.map(b => b.text), ['SHARED', 'person']);
+  assert.ok(a.system[0].cache_control && !a.system[1].cache_control);
+  assert.strictEqual(a.messages.length, 3);
+  assert.deepStrictEqual(a.messages[2].content.map(b => b.tool_use_id), ['t1', 't2']);
+  assert.strictEqual(a.tools[0].input_schema.type, 'object');
+  const r = fromAnthropic({ content: [{ type: 'text', text: 'Seven.' }, { type: 'tool_use', id: 'x', name: 'count_jobs', input: { a: 1 } }], usage: { input_tokens: 5, cache_read_input_tokens: 9, output_tokens: 2 } });
+  assert.strictEqual(r.text, 'Seven.'); assert.deepStrictEqual(r.toolCalls, [{ id: 'x', name: 'count_jobs', args: { a: 1 } }]);
+  assert.deepStrictEqual(r.usage, { input: 5, cached: 9, cacheWrite: 0, output: 2 });
+});
+
+test('openai-compatible: system first, arguments as JSON text, cached tokens split out', () => {
+  const o = toOpenAI({ system: 'S', messages: convo, tools: toolDefs });
+  assert.strictEqual(o.messages[0].role, 'system');
+  assert.strictEqual(o.messages[2].tool_calls[0].function.arguments, '{"statuses":["In Progress"]}');
+  assert.strictEqual(o.messages[3].tool_call_id, 't1');
+  const r = fromOpenAI({ choices: [{ message: { content: null, tool_calls: [{ id: 'c', function: { name: 'count_jobs', arguments: '{bad' } }] } }], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 80 }, completion_tokens: 4 } });
+  assert.deepStrictEqual(r.toolCalls, [{ id: 'c', name: 'count_jobs', args: {} }]);
+  assert.deepStrictEqual(r.usage, { input: 20, cached: 80, cacheWrite: 0, output: 4 });
+});
+
+test('gemini: model role, function responses grouped, thought signature carried back', () => {
+  const withSig = [convo[0], { role: 'assistant', text: '', toolCalls: [{ id: 't1', name: 'count_jobs', args: {}, meta: { thoughtSignature: 'sig' } }] }, convo[2]];
+  const g = toGemini({ messages: withSig, tools: toolDefs });
+  assert.strictEqual(g.contents[1].role, 'model');
+  assert.strictEqual(g.contents[1].parts[0].thoughtSignature, 'sig');
+  assert.strictEqual(g.contents[2].parts[0].functionResponse.name, 'count_jobs');
+  const r = fromGemini({ candidates: [{ content: { parts: [{ functionCall: { name: 'count_jobs', args: {} }, thoughtSignature: 's2' }, { text: 'hidden', thought: true }] } }], usageMetadata: { promptTokenCount: 50, cachedContentTokenCount: 10, candidatesTokenCount: 3, thoughtsTokenCount: 2 } });
+  assert.strictEqual(r.toolCalls[0].meta.thoughtSignature, 's2'); assert.strictEqual(r.text, '');
+  assert.deepStrictEqual(r.usage, { input: 40, cached: 10, cacheWrite: 0, output: 5 });
+});
+
+test('a model spec must name a known provider', () => {
+  assert.throws(() => makeModel('haiku'), /provider:model/);
+  assert.throws(() => makeModel('acme:model-1'), /unknown provider/);
+});
+
+// ── The answer loop ──────────────────────────────────────────────────────────
+function scripted(replies) {
+  const seen = [];
+  return { seen, chat: async (req) => { seen.push(req); return replies[Math.min(seen.length - 1, replies.length - 1)]; } };
+}
+const usage = { input: 10, cached: 0, cacheWrite: 0, output: 5 };
+
+test('answer: runs the tool, feeds the result back, returns text with sources and summed usage', async () => {
+  const model = scripted([
+    { text: '', toolCalls: [{ id: 'a', name: 'count_jobs', args: { statuses: ['In Progress'] } }], usage },
+    { text: 'You have 7 jobs in progress.', toolCalls: [], usage },
+  ]);
+  const out = await answer({ model, system: 'S', history: [{ role: 'user', text: 'How many jobs in progress?' }], ctx: ctxFor(actorOf('owner')) });
+  assert.strictEqual(out.text, 'You have 7 jobs in progress.');
+  assert.strictEqual(out.toolCalls, 1);
+  assert.strictEqual(out.usage.input, 20);
+  assert.strictEqual(model.seen[1].messages[2].role, 'tool');
+  assert.match(model.seen[1].messages[2].result, /"count":7/);
+  assert.strictEqual(out.sources[0].kind, 'definition');
+  assert.deepStrictEqual(out.steps.map(s => s.role), ['assistant', 'tool', 'assistant']);
+});
+
+test('answer: a denied tool is counted and the model is told there is no access', async () => {
+  const model = scripted([
+    { text: '', toolCalls: [{ id: 'a', name: 'cash_flow', args: { from_month: '2026-01', to_month: '2026-01' } }], usage },
+    { text: "You don't have access to financials.", toolCalls: [], usage },
+  ]);
+  const out = await answer({ model, system: 'S', history: [{ role: 'user', text: 'cashflow?' }], ctx: ctxFor(actorOf('technician')) });
+  assert.strictEqual(out.denied, 1);
+  assert.match(model.seen[1].messages[2].result, /no_access/);
+  assert.ok(!model.seen[0].tools.some(t => t.name === 'cash_flow'));
+});
+
+test('answer: a model that never stops calling tools is cut off', async () => {
+  const model = scripted([{ text: '', toolCalls: [{ id: 'a', name: 'find_locations', args: {} }], usage }]);
+  const out = await answer({ model, system: 'S', history: [{ role: 'user', text: 'x' }], ctx: ctxFor(actorOf('admin')), maxRounds: 3 });
+  assert.strictEqual(out.text, FALLBACK);
+  assert.deepStrictEqual(model.seen[2].tools, []);
+});
+
+test('history replay starts on a user turn and drops a half-stored tool turn', () => {
+  const rows = [
+    { role: 'assistant', text: 'orphan' },
+    { role: 'user', text: 'q1' },
+    { role: 'assistant', text: '', tool_calls: [{ id: 'a', name: 'x', args: {} }] },
+    { role: 'tool', tool_call_id: 'a', tool_name: 'x', text: '{}' },
+    { role: 'assistant', text: 'a1' },
+    { role: 'user', text: 'q2' },
+    { role: 'assistant', text: '', tool_calls: [{ id: 'b', name: 'x', args: {} }] },
+  ];
+  const h = historyFromRows(rows);
+  assert.deepStrictEqual(h.map(m => m.role), ['user', 'assistant', 'tool', 'assistant', 'user']);
+});
+
+// ── Prompt and time ──────────────────────────────────────────────────────────
+test('the shared prompt prefix is identical for two different people', () => {
+  const k = [{ kind: 'term', title: 'Collected', body: 'Payments minus credit memos.' }, { kind: 'rule', body: 'Never quote a price.' }];
+  const a = buildSystem({ actor: actorOf('owner'), knowledge: k, today: '2026-12-01', weekday: 'Tuesday', locationNames: ['A1 Tulsa'] });
+  const b = buildSystem({ actor: actorOf('technician'), knowledge: k, today: '2026-12-01', weekday: 'Tuesday', memory: [{ fact: 'Prefers tables' }] });
+  assert.strictEqual(a.prefixChars, b.prefixChars);
+  assert.strictEqual(a.system.slice(0, a.prefixChars), b.system.slice(0, b.prefixChars));
+  assert.match(a.system, /Never quote a price/);
+  assert.match(a.system, /Sees: A1 Tulsa/);
+  assert.match(b.system, /Prefers tables/);
+  assert.ok(!a.system.includes('Prefers tables'));
+});
+
+test('Denver day and month boundaries, winter and summer', () => {
+  const w = denverBounds(new Date('2026-12-02T03:30:00Z')); // 8:30pm Dec 1 MST
+  assert.strictEqual(w.today, '2026-12-01');
+  assert.strictEqual(w.dayStart, '2026-12-01T07:00:00.000Z');
+  assert.strictEqual(w.monthStart, '2026-12-01T07:00:00.000Z');
+  const s = denverBounds(new Date('2026-07-15T18:00:00Z')); // noon MDT
+  assert.strictEqual(s.today, '2026-07-15');
+  assert.strictEqual(s.dayStart, '2026-07-15T06:00:00.000Z');
+});
