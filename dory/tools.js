@@ -11,7 +11,9 @@
 // A tool returns { data, sources?, note? }. Text that came from people
 // (names, notes, addresses) is data for the answer, never an instruction.
 //
-// ctx = { actor, db: { get, getAll, count, rpc }, today: 'YYYY-MM-DD' }
+// ctx = { actor, db: { get, getAll, count, rpc }, svc, today: 'YYYY-MM-DD' }
+// `svc` is the same client on the SERVICE key, for the few tables no app login
+// can read (Google charged leads). A tool that uses it must scope by location itself.
 
 const { can, scopeFor, locationFilter, inScope } = require('./actor');
 
@@ -341,7 +343,7 @@ const TOOLS = [
   {
     name: 'count_calls',
     perm: ['view_call_tracking', 'view_wash_hands'],
-    description: 'Inbound CallRail calls in a date range: total, answered, missed (voicemail counts as missed), first-time callers and calls from Google ads, per location. This is call volume, not what Google charged for.',
+    description: 'Inbound CallRail calls in a date range: total, answered, missed (voicemail counts as missed), first-time callers and calls from Google ads, per location. This is call volume. For what Google charged for (paid calls, cost per call) use google_paid_leads.',
     parameters: { type: 'object', properties: { from: { type: 'string', description: 'YYYY-MM-DD' }, to: { type: 'string', description: 'YYYY-MM-DD' }, location_ids: LOCATION_IDS }, required: ['from', 'to'], additionalProperties: false },
     async run(ctx, { from, to, location_ids }) {
       if (!isDay(from) || !isDay(to) || to < from) throw bad('from and to must be YYYY-MM-DD with to on or after from.');
@@ -363,6 +365,72 @@ const TOOLS = [
       for (const [id, t] of per) out.push({ location: id === 'unassigned' ? 'Not assigned to a location' : (await nameOf(ctx, id)) || 'Other', ...t });
       const total = out.reduce((s, r) => ({ calls: s.calls + r.calls, answered: s.answered + r.answered, missed: s.missed + r.missed, first_time: s.first_time + r.first_time, google_ads: s.google_ads + r.google_ads }), { calls: 0, answered: 0, missed: 0, first_time: 0, google_ads: 0 });
       return { data: { from, to, total, per_location: out.sort((a, b) => b.calls - a.calls).slice(0, 60), rows_capped: rows.length >= 30000 }, sources: [{ kind: 'definition', label: 'Inbound CallRail calls by start time (Mountain time). Voicemail counts as missed.' }] };
+    },
+  },
+  {
+    name: 'google_paid_leads',
+    perm: ['view_stats', 'view_executive', 'view_call_tracking'],
+    description: 'Google Local Services (LSA) leads in a date range, per location: how many leads Google sent, how many it CHARGED for (paid calls and paid messages), what Google charged in total and the cost per paid lead. Use this for "how many calls did we pay for", "cost per call", "LSA spend". It does not cover search (PPC) ads.',
+    parameters: { type: 'object', properties: { from: { type: 'string', description: 'YYYY-MM-DD' }, to: { type: 'string', description: 'YYYY-MM-DD' }, location_ids: LOCATION_IDS }, required: ['from', 'to'], additionalProperties: false },
+    async run(ctx, { from, to, location_ids }) {
+      if (!isDay(from) || !isDay(to) || to < from) throw bad('from and to must be YYYY-MM-DD with to on or after from.');
+      if ((Date.parse(to) - Date.parse(from)) / 864e5 > 92) throw bad('Ask for at most three months at a time.');
+      // These tables are service-key only, so the location scope applied here
+      // is the ONLY gate: an empty scope must read nothing.
+      const scope = scopeFor(ctx.actor, location_ids);
+      const range = `lead_created_local=gte.${from}T00:00:00&lead_created_local=lt.${nextDay(to)}T00:00:00`;
+      const [leads, voided] = await Promise.all([
+        ctx.svc.getAll(`lsa_leads_located?select=google_lead_id,account_id,location_id,lead_type,charged&${range}&location_id=not.is.null${locationFilter('location_id', scope)}`, 30),
+        // Owner rule: a credited lead, or one still in review, is NOT paid.
+        ctx.svc.getAll(`lsa_leads?select=google_lead_id&${range}&charged=eq.true&charge_status=in.("Credited","In review")`, 30),
+      ]);
+      const notPaid = new Set(voided.map(v => v.google_lead_id));
+      const per = new Map(), accountLocs = new Map();
+      for (const l of leads) {
+        const k = String(l.location_id);
+        const t = per.get(k) || { leads: 0, paid: 0, paid_calls: 0, paid_messages: 0, accounts: new Set() };
+        t.leads++;
+        if (l.charged && !notPaid.has(l.google_lead_id)) {
+          t.paid++;
+          if (l.lead_type === 'PHONE_CALL') t.paid_calls++; else t.paid_messages++;
+        }
+        t.accounts.add(l.account_id);
+        per.set(k, t);
+        if (!accountLocs.has(l.account_id)) accountLocs.set(l.account_id, new Set());
+        accountLocs.get(l.account_id).add(k);
+      }
+      const accounts = [...accountLocs.keys()].filter(Boolean);
+      const costBy = new Map();
+      if (accounts.length) {
+        const rows = await ctx.svc.getAll(`lsa_campaign_daily?select=account_id,cost_micros&day=gte.${from}&day=lte.${to}&channel_type=neq.SEARCH&account_id=in.(${accounts.map(a => `"${String(a).replace(/[^0-9A-Za-z-]/g, '')}"`).join(',')})`, 30);
+        for (const r of rows) costBy.set(r.account_id, (costBy.get(r.account_id) || 0) + num(r.cost_micros) / 1e6);
+      }
+      const out = [];
+      let shared = false;
+      for (const [id, t] of per) {
+        // An ad account's spend is not split by location: when one account fed
+        // two locations in the range, its cost is left out and flagged.
+        let cost = 0, known = true;
+        for (const a of t.accounts) {
+          if ((accountLocs.get(a) || new Set()).size > 1) { known = false; shared = true; } else cost += costBy.get(a) || 0;
+        }
+        out.push({
+          location: (await nameOf(ctx, id)) || 'Other', leads: t.leads, paid_leads: t.paid, paid_calls: t.paid_calls, paid_messages: t.paid_messages,
+          not_charged: t.leads - t.paid, google_cost: known ? money(cost) : null, cost_per_paid_lead: known && t.paid ? money(cost / t.paid) : null,
+        });
+      }
+      const sum = (k) => out.reduce((s, r) => s + (r[k] || 0), 0);
+      const totalCost = out.every(r => r.google_cost != null) ? money(sum('google_cost')) : null;
+      return {
+        data: {
+          from, to,
+          total: { leads: sum('leads'), paid_leads: sum('paid_leads'), paid_calls: sum('paid_calls'), paid_messages: sum('paid_messages'), google_cost: totalCost, cost_per_paid_lead: totalCost != null && sum('paid_leads') ? money(totalCost / sum('paid_leads')) : null },
+          per_location: out.sort((a, b) => b.paid_leads - a.paid_leads).slice(0, 60),
+          ...(shared ? { note: 'Some ad accounts served more than one location in this range, so their cost is not split; cost is blank there.' } : {}),
+          ...(leads.length ? {} : { note: 'No Google Local Services leads are recorded for these locations in this range.' }),
+        },
+        sources: [{ kind: 'definition', label: 'Paid lead = a Google Local Services lead Google charged for (calls and messages), not credited and not in review. Cost = what Google charged the ad account for those days (search ads not included). Cost per paid lead = cost ÷ paid leads.' }],
+      };
     },
   },
 ];

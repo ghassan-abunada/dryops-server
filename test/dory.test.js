@@ -27,7 +27,7 @@ function fakeDb(answers = {}) {
     rpc: async (fn, args) => { calls.push(`rpc:${fn}:${JSON.stringify(args)}`); return answers[`rpc:${fn}`] || []; },
   };
 }
-const ctxFor = (actor, db = fakeDb()) => ({ actor, db, today: '2026-12-01' });
+const ctxFor = (actor, db = fakeDb(), svc = fakeDb()) => ({ actor, db, svc, today: '2026-12-01' });
 
 // ── Permissions ───────────────────────────────────────────────────────────────
 test('permission defaults match the app fixture and cover every role', () => {
@@ -82,6 +82,7 @@ const EXPECT = {
   cash_flow: ['admin', 'owner', 'executive', 'expansion_manager'],
   card_spend: ['admin', 'owner', 'executive', 'expansion_manager'],
   count_calls: ['admin', 'executive', 'expansion_manager'],
+  google_paid_leads: ['admin', 'owner', 'executive', 'expansion_manager'],
 };
 
 test('every tool is in the matrix', () => {
@@ -182,6 +183,31 @@ test('a tool failure never throws and never invents data', async () => {
   const r = await runTool(ctxFor(actorOf('admin'), db), 'find_jobs', { query: 'abc' });
   assert.strictEqual(r.ok, false);
   assert.match(r.result, /failed/);
+});
+
+test('google_paid_leads: charged minus credited / in review, cost per paid lead, owner scoped on the service read', async () => {
+  const leads = [
+    { google_lead_id: 'a', account_id: '950', location_id: LOC_A, lead_type: 'PHONE_CALL', charged: true },
+    { google_lead_id: 'b', account_id: '950', location_id: LOC_A, lead_type: 'MESSAGE', charged: true },
+    { google_lead_id: 'c', account_id: '950', location_id: LOC_A, lead_type: 'PHONE_CALL', charged: true },
+    { google_lead_id: 'd', account_id: '950', location_id: LOC_A, lead_type: 'PHONE_CALL', charged: false },
+  ];
+  const svc = fakeDb({ getAll: [] });
+  svc.getAll = async (p) => { svc.calls.push(p); return p.startsWith('lsa_leads_located') ? leads : p.startsWith('lsa_leads?') ? [{ google_lead_id: 'c' }] : [{ account_id: '950', cost_micros: 300000000 }, { account_id: '950', cost_micros: 100000000 }]; };
+  const db = fakeDb({ locations: [{ id: LOC_A, name: 'A1 Dallas' }] });
+  const r = await runTool(ctxFor(actorOf('owner'), db, svc), 'google_paid_leads', { from: '2026-11-01', to: '2026-11-30', location_ids: [LOC_A, LOC_B] });
+  const d = JSON.parse(r.result);
+  assert.deepStrictEqual(d.total, { leads: 4, paid_leads: 2, paid_calls: 1, paid_messages: 1, google_cost: 400, cost_per_paid_lead: 200 });
+  assert.strictEqual(d.per_location[0].location, 'A1 Dallas');
+  const path = svc.calls.find(p => p.startsWith('lsa_leads_located'));
+  assert.ok(path.includes(`location_id=in.("${LOC_A}")`) && !path.includes(LOC_B));
+  assert.ok(svc.calls.some(p => p.startsWith('lsa_campaign_daily') && p.includes('channel_type=neq.SEARCH')));
+});
+
+test('google_paid_leads: an owner with no locations in scope reads nothing', async () => {
+  const svc = fakeDb();
+  await runTool(ctxFor(actorOf('owner'), fakeDb(), svc), 'google_paid_leads', { from: '2026-11-01', to: '2026-11-30', location_ids: [LOC_B] });
+  assert.match(svc.calls.find(p => p.startsWith('lsa_leads_located')), /00000000-0000-0000-0000-000000000000/);
 });
 
 // ── Budget ───────────────────────────────────────────────────────────────────
