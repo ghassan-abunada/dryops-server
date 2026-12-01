@@ -7672,6 +7672,30 @@ require('./lsaProfileSync')(app, {
   GOOGLE_ADS_SA_JSON: (process.env.GOOGLE_ADS_SA_JSON || '').trim(),
 });
 
+// ── TV wall-board (board.js): GET /board/<token> for an office TV, read-only ──
+const board = require('./board').createBoard({
+  sbGet,
+  sbRpcJson: async (fn, body) => {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, { method: 'POST', headers: SB_JSON_HEADERS, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(`${fn} ${r.status} ${(await r.text()).slice(0, 200)}`);
+    return r.json();
+  },
+  jnFetch: async (pathAndQuery) => {
+    const r = await fetch(`${JN_BASE}/${pathAndQuery}`, { headers: { Authorization: `bearer ${JN_TOKEN}`, Accept: 'application/json' } });
+    if (!r.ok) throw new Error(`JobNimbus ${r.status}`);
+    return r.json();
+  },
+  fetchBytes: async (kind, ref) => {
+    const r = kind === 'jn'
+      ? await fetch(`${JN_BASE}/${ref}`, { headers: { Authorization: `bearer ${JN_TOKEN}` } })
+      : await fetch(ref);
+    return r.ok ? Buffer.from(await r.arrayBuffer()) : null;
+  },
+  sharp: require('sharp'),
+  log: (...a) => console.log(...a),
+});
+board.mount(app);
+
 // Dory, the in-app assistant (dory/index.js): answers as the asker through
 // typed, permission-gated tools; history, rules and usage live in Postgres so
 // the model (DORY_MODEL_FAST / DORY_MODEL_STRONG = provider:model) is swappable.

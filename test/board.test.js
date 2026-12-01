@@ -1,0 +1,103 @@
+// TV wall-board shaping (board.js). Run: npm test
+const test = require('node:test');
+const assert = require('node:assert');
+const { shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule } = require('../board');
+
+test('location names shorten to a brand, a city and a tag', () => {
+  assert.deepStrictEqual(shortLocation('24 Hour Flood Pros of Dallas'), { name: '24', city: 'Dallas', tag: '24' });
+  assert.deepStrictEqual(shortLocation('One Stop Restoration of Dallas'), { name: 'One Stop', city: 'Dallas', tag: 'OSR' });
+  assert.deepStrictEqual(shortLocation('American Packout of Fort Worth'), { name: 'AP', city: 'Ft Worth', tag: 'AP' });
+  assert.deepStrictEqual(shortLocation('Gurr Brothers Construction of Texas (Dallas)'), { name: 'Gurr Brothers Construction', city: 'Texas (Dallas)', tag: 'GBC' });
+});
+
+test('contact names lose the job suffix', () => {
+  assert.strictEqual(cleanName('Mohamed Sayed (TXWF - DAL - MIT)', null), 'Mohamed Sayed');
+  assert.strictEqual(cleanName('', 'Brad Echols (OSR - DAL - MIT)'), 'Brad Echols');
+  assert.strictEqual(cleanName('Christopher  Davidson (DAL)', null), 'Christopher Davidson');
+  assert.strictEqual(cleanName('Darren Wells1', null), 'Darren Wells');
+});
+
+test('roles: technicians, project managers (an owner-tier app role), everyone else is an owner', () => {
+  const appRoles = { pm: { id: 'pm', name: 'Project Manager' } };
+  assert.strictEqual(roleOf({ role: 'technician' }, appRoles), 'tech');
+  assert.strictEqual(roleOf({ role: 'technician_2' }, appRoles), 'tech');
+  assert.strictEqual(roleOf({ role: 'owner', app_role_id: 'pm' }, appRoles), 'pm');
+  assert.strictEqual(roleOf({ role: 'owner' }, appRoles), 'owner');
+  assert.strictEqual(roleOf({ role: 'admin' }, appRoles), 'owner');
+});
+
+test('the local clock gives the day, the minute and the UTC instants of midnight and the 1st', () => {
+  const c = localClock(new Date('2026-11-30T20:05:00Z'), 'America/Chicago');   // 2:05 PM CST
+  assert.strictEqual(c.date, '2026-11-30');
+  assert.strictEqual(c.min, 14 * 60 + 5);
+  assert.strictEqual(c.dayStart.toISOString(), '2026-11-30T06:00:00.000Z');
+  assert.strictEqual(c.monthStart.toISOString(), '2026-11-01T06:00:00.000Z');
+  assert.strictEqual(c.dayLabel, 'Mon Nov 30');
+  assert.strictEqual(c.monthLabel, 'November');
+  const summer = localClock(new Date('2026-07-04T03:30:00Z'), 'America/Chicago');   // Jul 3, 10:30 PM CDT
+  assert.strictEqual(summer.date, '2026-07-03');
+  assert.strictEqual(summer.dayStart.toISOString(), '2026-07-03T05:00:00.000Z');
+});
+
+test('times read as a clock time today and with the weekday before that', () => {
+  const now = new Date('2026-11-30T20:05:00Z');
+  assert.strictEqual(timeLabel(new Date('2026-11-30T18:57:00Z'), 'America/Chicago', now), '12:57 PM');
+  assert.strictEqual(timeLabel(new Date('2026-11-29T21:38:00Z'), 'America/Chicago', now), 'Sun 3:38 PM');
+});
+
+test('stats: a Contents location has no calls, testing rate or packouts referred', () => {
+  const month = { leads: 20, landed: 16, insurance: 13, tested: 1, packouts_sold: 0, invoiced: '227734.26', collected: 192544.52, ar: 309325.06, total_calls: 0, missed_calls: 0 };
+  const ap = shapeStats({ location_type: 'Contents' }, { leads: 1, landed: 0 }, month);
+  assert.deepStrictEqual(ap.today, { leads: 1, landed: 0, calls: null, missed: null });
+  assert.strictEqual(ap.month.tested, null);
+  assert.strictEqual(ap.month.po, null);
+  assert.strictEqual(ap.month.invoiced, 227734.26);
+  const mit = shapeStats({ location_type: 'Mitigation' }, { leads: 0, landed: 0, total_calls: 3, missed_calls: 1 }, { ...month, packouts_sold: 11, tested: 12 });
+  assert.deepStrictEqual(mit.today, { leads: 0, landed: 0, calls: 3, missed: 1 });
+  assert.strictEqual(mit.month.po, 11);
+  assert.deepStrictEqual(shapeStats({ location_type: 'Mitigation' }, null, null).today, { leads: 0, landed: 0, calls: 0, missed: 0 });
+});
+
+test('jobs: columns count everything, show the longest in status first, and total what is due', () => {
+  const now = new Date('2026-11-30T20:00:00Z').getTime(), ago = (d) => new Date(now - d * 86400e3).toISOString();
+  const jobs = [
+    { client_name: 'A One (X)', status: 'Lead', location_id: 'l1', status_changed_at: ago(2) },
+    { client_name: 'B Two', status: 'Customer Requested Hold', location_id: 'l1', status_changed_at: ago(9) },
+    { client_name: 'C Three', status: 'In Progress', location_id: 'l2', status_changed_at: ago(4), lat: 32.9, lng: -96.8 },
+    { client_name: 'D Four', status: 'Pending Abatement', location_id: 'l2', jn_updated: ago(1), lat: 32.7, lng: -97.1 },
+    { client_name: 'E Five', status: 'In Progress', location_id: 'l2', status_changed_at: ago(3) },
+    { client_name: 'F Six', status: 'Invoiced', location_id: 'l1', status_changed_at: ago(30), approved_invoice_due: '1200.60' },
+    { client_name: 'G Seven', status: 'Invoiced', location_id: 'l1', status_changed_at: ago(40), approved_invoice_due: 800 },
+  ];
+  const { board, mapJobs } = shapeJobs(jobs, (id) => (id === 'l1' ? '24' : 'OSR'), now, 1);
+  const col = (n) => board.find((c) => c.name === n);
+  assert.strictEqual(col('Leads').n, 2);
+  assert.deepStrictEqual(col('Leads').cards, [['B Two', '24', 9]]);
+  assert.strictEqual(col('Leads').staleAfter, 3);
+  assert.strictEqual(col('Invoiced').total, 2001);
+  assert.deepStrictEqual(col('Invoiced').cards, [['G Seven', '24', 40, 800]]);
+  assert.strictEqual(col('In Progress').n, 3);
+  assert.deepStrictEqual(mapJobs, [['C Three', 'OSR', 4, 32.9, -96.8, 0], ['D Four', 'OSR', 1, 32.7, -97.1, 1]]);   // no pin without coordinates
+});
+
+test('schedule: blocks, people in order of appearance, roles and standing demo teams', () => {
+  const profiles = [
+    { id: 'a', full_name: 'Ali Zayyad', role: 'owner' }, { id: 'c', full_name: 'Colt Smith', role: 'owner', app_role_id: 'pm' },
+    { id: 'k', full_name: 'Kyson Arrington', role: 'technician' }, { id: 'j', full_name: 'Jace Gilman', role: 'technician_2' }, { id: 'g', full_name: 'Aiden Gilman', role: 'technician' },
+  ];
+  const visits = [
+    { task_type: 'demo', status: 'in_progress', block_kind: 'full_day', slot_start_min: 480, slot_end_min: 1080, assigned_to_ids: ['k'], completion_pct: 50, location_id: 'l1', jobs: { client_name: 'Brad Echols (DAL)' } },
+    { task_type: 'adjuster_walk', status: 'scheduled', slot_start_min: 600, slot_end_min: 720, assigned_to_ids: ['c'], location_id: 'l1', jobs: { client_name: 'Mike Garcia' } },
+    { task_type: 'other', task_label: 'Ride Along', status: 'scheduled', slot_start_min: null, slot_end_min: null, assigned_to_ids: [], location_id: 'l1', jobs: null },
+    { task_type: 'monitor', status: 'completed', slot_start_min: 720, slot_end_min: 840, assigned_to_ids: ['a', 'missing'], location_id: 'l1', jobs: { client_name: '', name: 'Marvin Hsiao (A1)' } },
+  ];
+  const s = shapeSchedule(visits, profiles, { pm: { name: 'Project Manager' } }, [['g', 'j'], ['gone']], () => 'OSR');
+  assert.deepStrictEqual(s.visits[0], { type: 'demo', s: 480, e: 1080, loc: 'OSR', who: 'Brad Echols', techs: ['Kyson Arrington'], status: 'in_progress', pct: 50 });
+  assert.deepStrictEqual(s.visits[1], { type: 'adjuster_walk', s: 600, e: 720, loc: 'OSR', who: 'Mike Garcia', techs: ['Colt Smith'], status: 'scheduled', label: 'Adjuster' });
+  assert.deepStrictEqual(s.visits[2], { type: 'other', s: 480, e: 1080, loc: 'OSR', who: '', techs: [], status: 'scheduled', label: 'Ride Along' });
+  assert.deepStrictEqual(s.visits[3].techs, ['Ali Zayyad']);
+  assert.strictEqual(s.unassigned, 1);
+  assert.deepStrictEqual(s.techs, ['Kyson Arrington', 'Colt Smith', 'Ali Zayyad', 'Aiden Gilman', 'Jace Gilman']);
+  assert.deepStrictEqual(s.roles, { 'Colt Smith': 'pm', 'Ali Zayyad': 'owner' });
+  assert.deepStrictEqual(s.demoTeams, [['Aiden Gilman', 'Jace Gilman']]);
+});
