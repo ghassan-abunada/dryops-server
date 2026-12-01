@@ -536,19 +536,51 @@ const TOOLS = [
           other_netsuite_lines: bank.length || deposits.length ? [] : lines.slice(0, 6).map(show), searched: { from, to },
         });
       }
+      // Nothing for the exact amount: the books may hold it under another amount
+      // (fees, a split, a combined deposit). Look for the customer by name instead.
+      let byName = null;
+      const surname = surnameOf(job.client_name || job.name);
+      if (surname && out.some(o => o.status === 'not_found_in_netsuite')) {
+        const dates = payments.map(p => String(p.jn_created).slice(0, 10)).sort();
+        const from = day(dates[0], -30), to = day(dates[dates.length - 1], 60);
+        const where = `WHERE tal.posting = 'T' AND tl.subsidiary IN (${subs.join(',')}) AND t.trandate >= TO_DATE('${from}', 'YYYY-MM-DD') AND t.trandate <= TO_DATE('${to}', 'YYYY-MM-DD')`;
+        const tries = [
+          ['memo', `SELECT ${cols} ${base} ${where} AND (UPPER(t.memo) LIKE '%${surname}%' OR UPPER(tl.memo) LIKE '%${surname}%')`],
+          ['customer', `SELECT ${cols} ${base} ${where} AND tl.entity IN (SELECT id FROM customer WHERE UPPER(entityid) LIKE '%${surname}%' OR UPPER(companyname) LIKE '%${surname}%' OR UPPER(lastname) LIKE '%${surname}%')`],
+        ];
+        const found = new Map(), failed = [];
+        for (const [label, q] of tries) {
+          try { for (const l of await ctx.netsuite(q)) found.set(`${l.id}|${l.account}|${l.amount}`, l); }
+          catch (err) { failed.push(label); console.error(`[dory] netsuite ${label} search:`, err.message); }
+        }
+        const lines = [...found.values()].sort((a, b) => String(a.d).localeCompare(String(b.d)));
+        byName = {
+          searched_for: surname, from, to, could_not_search: failed,
+          lines: lines.slice(0, 14).map(l => ({ date: l.d, type: l.type, number: l.tranid || null, account: l.account, account_type: l.accttype, amount: money(num(l.amount)), who: l.entity || null, memo: l.memo ? String(l.memo).slice(0, 120) : null })),
+          lines_total: lines.length,
+          ...(lines.length || failed.length ? {} : { note: `NetSuite has no entry mentioning ${surname} in these books in this window either. The payment may sit inside a combined bank deposit with no customer name, or not be entered yet.` }),
+        };
+      }
       return {
-        data: { job: job.name, number: job.number, books: map.map(m => m.subsidiary_name), payments: out, caution: 'Matched on exact amount and date window, not on a job reference. Say which amount and date matched, and if two different entries could be the same amount, say so.' },
+        data: { job: job.name, number: job.number, books: map.map(m => m.subsidiary_name), payments: out, ...(byName ? { netsuite_entries_by_customer_name: byName } : {}), caution: 'The first search matches the exact amount and date window, not a job reference. Not finding the amount is NOT proof the money is missing: say what was searched, show any entries found under the customer name (same surname can be a different customer), and say what to check next.' },
         sources: [{ kind: 'job', id: job.id, label: job.name || 'Job' }, { kind: 'definition', label: 'Checked live in NetSuite: posting lines for the exact payment amount in this location\'s books, from 7 days before to 45 days after JobNimbus recorded the payment. A Bank account line means it is in the bank ledger; NetSuite is the books, not the bank statement itself.' }],
       };
     },
   },
 ];
 
+// "Enna Holcomb (DAL)" → HOLCOMB: the word a NetSuite memo or customer record would carry.
+// Letters only, so it is safe inside a LIKE.
+function surnameOf(name) {
+  const words = String(name || '').replace(/\(.*?\)/g, ' ').replace(/[^A-Za-z\s'-]/g, ' ').split(/\s+/).map(w => w.replace(/[^A-Za-z]/g, '')).filter(w => w.length >= 3 && !/^(llc|inc|the|and|mit|con|reb|tst)$/i.test(w));
+  return words.length ? words[words.length - 1].toUpperCase().slice(0, 30) : null;
+}
+
 // A job the asker may see, or a not_found error. The row is read through the
 // asker's token and then checked against their locations (the owner rule).
 async function visibleJob(ctx, jobId) {
   if (!isUuid(jobId)) throw bad('job_id must come from find_jobs.');
-  const rows = await ctx.db.get(`jobs?id=eq.${jobId}&select=id,name,number,status,location_id`);
+  const rows = await ctx.db.get(`jobs?id=eq.${jobId}&select=id,name,number,status,location_id,client_name`);
   const j = rows && rows[0];
   if (!j || !inScope(ctx.actor, j.location_id)) throw new ToolError('not_found', 'No job with that id is visible to this person.');
   return j;
@@ -584,4 +616,4 @@ async function runTool(ctx, name, args) {
   }
 }
 
-module.exports = { TOOLS, toolsFor, runTool, ToolError, term, addMonths, slotLabel };
+module.exports = { TOOLS, toolsFor, runTool, ToolError, term, addMonths, slotLabel, surnameOf };
