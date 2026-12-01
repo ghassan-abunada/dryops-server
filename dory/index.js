@@ -188,7 +188,7 @@ module.exports = function mountDory(app, deps) {
 
       const fastSpec = settings.model_fast || process.env.DORY_MODEL_FAST || DEFAULT_FAST;
       const strongSpec = settings.model_strong || process.env.DORY_MODEL_STRONG || DEFAULT_STRONG;
-      const ctx = { actor, db, today: bounds.today };
+      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), today: bounds.today };
       let spec = fastSpec, tier = 'fast', out;
       const fast = modelFor(fastSpec);
       if (!fast) return res.status(503).json({ error: 'Dory is not set up yet: the model key is missing on the server.' });
