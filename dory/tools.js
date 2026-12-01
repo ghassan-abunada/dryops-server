@@ -276,9 +276,19 @@ const TOOLS = [
         conversion_pct: num(r.leads) ? Math.round((num(r.landed) / num(r.leads)) * 1000) / 10 : null,
         invoiced: money(r.invoiced), collected: money(r.collected), calls: num(r.calls),
       }));
+      const rate = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : null);
       const leads = out.reduce((s, r) => s + r.leads, 0), landed = out.reduce((s, r) => s + r.landed, 0);
+      // Totals first: a long per-location list is cut for length, the totals never are.
+      const byMonth = new Map();
+      for (const r of out) {
+        const t = byMonth.get(r.month) || { month: r.month, locations: 0, leads: 0, landed: 0, invoiced: 0, collected: 0, calls: 0 };
+        t.locations++; t.leads += r.leads; t.landed += r.landed; t.invoiced += r.invoiced; t.collected += r.collected; t.calls += r.calls;
+        byMonth.set(r.month, t);
+      }
+      const per_month = [...byMonth.values()].sort((a, b) => a.month.localeCompare(b.month)).map(t => ({ ...t, invoiced: money(t.invoiced), collected: money(t.collected), conversion_pct: rate(t.landed, t.leads) }));
+      const top = out.slice().sort((a, b) => b.month.localeCompare(a.month) || b.landed - a.landed).slice(0, 36);
       return {
-        data: { rows: out.slice(0, 120), combined: { leads, landed, conversion_pct: leads ? Math.round((landed / leads) * 1000) / 10 : null }, current_month_is_partial: true },
+        data: { combined: { leads, landed, conversion_pct: rate(landed, leads) }, per_month, rows: top, rows_not_shown: out.length - top.length, current_month_is_partial: true },
         sources: [{ kind: 'definition', label: 'Conversion = landed ÷ leads. Leads: active jobs created that month. Landed: jobs now in In Production, Account Receivable or Completed. Collected = payments minus credit memos.' }],
       };
     },
@@ -431,6 +441,37 @@ const TOOLS = [
           ...(leads.length ? {} : { note: 'No Google Local Services leads are recorded for these locations in this range.' }),
         },
         sources: [{ kind: 'definition', label: 'Paid lead = a Google Local Services lead Google charged for (calls and messages), not credited and not in review. Cost = what Google charged the ad account for those days (search ads not included). Cost per paid lead = cost ÷ paid leads.' }],
+      };
+    },
+  },
+  {
+    name: 'google_jobs_landed',
+    perm: ['view_stats', 'view_executive', 'view_call_tracking'],
+    description: 'Jobs landed from Google and the true Google conversion rate, per location, by week (Monday to Sunday) or by month: paid Google Local Services leads, landed jobs whose lead type is Google, and landed ÷ paid leads. Use for "how many jobs did we land from Google last week / last month". Periods count back from the current one, which is still in progress.',
+    parameters: { type: 'object', properties: { period: { type: 'string', enum: ['week', 'month'] }, periods: { type: 'integer', minimum: 1, maximum: 12, description: 'How many weeks or months back, counting the current one. "Last week" needs 2.' }, location_ids: LOCATION_IDS }, required: ['period', 'periods'], additionalProperties: false },
+    async run(ctx, { period, periods, location_ids }) {
+      const n = Math.min(12, Math.max(1, Math.floor(num(periods)) || 2));
+      const monthly = period === 'month';
+      const scope = scopeFor(ctx.actor, location_ids);
+      // The database gives owners every location here; the scope is re-applied on the rows.
+      const rows = (await ctx.db.rpc(monthly ? 'google_lsa_conversion_monthly' : 'google_lsa_conversion', { p_location_ids: scope.all ? null : scope.ids, ...(monthly ? { p_months: n } : { p_weeks: n }) })) || [];
+      const mine = rows.filter(r => scope.all || scope.ids.includes(String(r.location_id)));
+      const rate = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : null);
+      const by = new Map();
+      for (const r of mine) {
+        const start = String(monthly ? r.period_start : r.week_start).slice(0, 10);
+        const t = by.get(start) || { starts: start, in_progress: !!r.is_current, paid_leads: 0, jobs_from_google: 0, locations: [] };
+        t.paid_leads += num(r.true_leads); t.jobs_from_google += num(r.jobs_from_google);
+        t.locations.push({ location: r.location_name || 'Other', paid_leads: num(r.true_leads), jobs_from_google: num(r.jobs_from_google), conversion_pct: rate(num(r.jobs_from_google), num(r.true_leads)) });
+        by.set(start, t);
+      }
+      const out = [...by.values()].sort((a, b) => b.starts.localeCompare(a.starts)).map(t => ({
+        starts: t.starts, in_progress: t.in_progress, paid_leads: t.paid_leads, jobs_from_google: t.jobs_from_google, conversion_pct: rate(t.jobs_from_google, t.paid_leads),
+        locations: t.locations.sort((a, b) => b.jobs_from_google - a.jobs_from_google || b.paid_leads - a.paid_leads).slice(0, Math.max(3, Math.floor(40 / by.size))), locations_total: t.locations.length,
+      }));
+      return {
+        data: { period: monthly ? 'month' : 'week (Monday to Sunday)', periods: out },
+        sources: [{ kind: 'definition', label: 'Jobs from Google = jobs created in the period with lead type Google that are now landed (In Production, Account Receivable or Completed). Paid leads = Google Local Services leads Google charged for, not credited and not in review. True Google conversion = jobs from Google ÷ paid leads.' }],
       };
     },
   },
