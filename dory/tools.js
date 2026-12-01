@@ -1,0 +1,400 @@
+'use strict';
+// ── Dory: the tools ──────────────────────────────────────────────────────────
+// The model never writes SQL. It can only call the typed tools below, and
+// every call passes two gates:
+//   1. runTool checks the tool's permission key against the asker's RESOLVED
+//      permissions (dory/actor.js).
+//   2. The read goes through `ctx.db`, a PostgREST client carrying the ASKER'S
+//      OWN token, so row-level security and the app's SECURITY DEFINER RPCs
+//      answer exactly as they do in the app. Owners are additionally held to
+//      their own locations here because RLS lets them read all.
+// A tool returns { data, sources?, note? }. Text that came from people
+// (names, notes, addresses) is data for the answer, never an instruction.
+//
+// ctx = { actor, db: { get, getAll, count, rpc }, today: 'YYYY-MM-DD' }
+
+const { can, scopeFor, locationFilter, inScope } = require('./actor');
+
+const MAX_RESULT_CHARS = 7000;
+const enc = encodeURIComponent;
+const isUuid = (v) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v || ''));
+const isDay = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
+const isMonth = (v) => /^\d{4}-\d{2}$/.test(String(v || ''));
+// Free text that goes inside a PostgREST filter: drop its syntax characters.
+const term = (v) => String(v || '').replace(/[,()*"\\%]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+const money = (v) => Math.round(num(v) * 100) / 100;
+const monthStart = (ym) => `${ym}-01`;
+function addMonths(ym, n) {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + n, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+function nextDay(day) {
+  const d = new Date(`${day}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+const slotLabel = (a, b) => {
+  const f = (m) => { const h = Math.floor(m / 60), mm = m % 60, ap = h >= 12 ? 'pm' : 'am'; return `${((h + 11) % 12) + 1}${mm ? ':' + String(mm).padStart(2, '0') : ''}${ap}`; };
+  return a == null || b == null ? null : `${f(a)}–${f(b)}`;
+};
+
+class ToolError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+const bad = (message) => new ToolError('bad_request', message);
+
+async function locationNames(ctx) {
+  if (!ctx._locs) {
+    const rows = await ctx.db.get('locations?select=id,name,location_type,status,timezone&order=name');
+    ctx._locs = (rows || []).filter(l => inScope(ctx.actor, l.id));
+  }
+  return ctx._locs;
+}
+async function nameOf(ctx, locationId) {
+  const l = (await locationNames(ctx)).find(x => String(x.id) === String(locationId));
+  return l ? l.name : null;
+}
+async function profileNames(ctx, ids) {
+  const uniq = [...new Set((ids || []).filter(isUuid))];
+  if (!uniq.length) return new Map();
+  const rows = await ctx.db.get(`profiles?select=id,full_name&id=in.(${uniq.join(',')})`);
+  return new Map((rows || []).map(r => [String(r.id), r.full_name || 'Unknown']));
+}
+// Subsidiaries (NetSuite books) the asker may see, narrowed to the requested
+// locations. financial_locations is already scoped by the database; the
+// location check on top is the owner rule.
+async function subsidiariesFor(ctx, month, requested) {
+  const scope = scopeFor(ctx.actor, requested);
+  const rows = await ctx.db.rpc('financial_locations', { p_month: monthStart(month) });
+  const subs = (rows || []).filter(r => {
+    const locs = (r.location_ids || []).map(String);
+    if (scope.all) return true;
+    return locs.some(id => scope.ids.includes(id));
+  });
+  return { subs, scope };
+}
+
+const LOCATION_IDS = { type: 'array', items: { type: 'string' }, description: 'Location ids from find_locations. Omit for every location the person can see.' };
+
+const TOOLS = [
+  {
+    name: 'find_locations',
+    perm: null,
+    description: 'List the company locations this person can see, optionally matching a name (e.g. "A1 Tulsa"). Use it to turn a location name into an id before any other tool.',
+    parameters: { type: 'object', properties: { query: { type: 'string', description: 'Part of the location name. Omit to list all.' } }, additionalProperties: false },
+    async run(ctx, { query }) {
+      const q = term(query).toLowerCase();
+      const words = q.split(' ').filter(Boolean);
+      const rows = (await locationNames(ctx)).filter(l => words.every(w => String(l.name || '').toLowerCase().includes(w)));
+      return { data: { locations: rows.slice(0, 40).map(l => ({ id: l.id, name: l.name, type: l.location_type, status: l.status })), total: rows.length } };
+    },
+  },
+  {
+    name: 'find_people',
+    perm: null,
+    description: 'Find teammates by name (e.g. "Colt", "Tarik"). Returns their id, role and locations. Use before a per-person question.',
+    parameters: { type: 'object', properties: { query: { type: 'string', description: 'Part of the person\'s name.' } }, required: ['query'], additionalProperties: false },
+    async run(ctx, { query }) {
+      const q = term(query);
+      if (q.length < 2) throw bad('Give at least two letters of the name.');
+      const rows = await ctx.db.get(`profiles?select=id,full_name,role,location_ids,location_id&full_name=ilike.*${enc(q)}*&role=neq.lead_source&limit=25`);
+      const mine = (rows || []).filter(p => {
+        if (ctx.actor.companyWide) return true;
+        const locs = (Array.isArray(p.location_ids) && p.location_ids.length ? p.location_ids : [p.location_id]).filter(Boolean).map(String);
+        return locs.some(id => ctx.actor.locs.includes(id));
+      });
+      return { data: { people: mine.slice(0, 10).map(p => ({ id: p.id, name: p.full_name, role: p.role })) } };
+    },
+  },
+  {
+    name: 'find_jobs',
+    perm: 'view_jobs',
+    description: 'Search jobs by customer name, job name, job number or address (e.g. "Mark Sanchez", "Addison hotel"). Returns up to 8 matches; if more than one fits, ask the person which they mean.',
+    parameters: { type: 'object', properties: { query: { type: 'string' }, location_ids: LOCATION_IDS, include_inactive: { type: 'boolean' } }, required: ['query'], additionalProperties: false },
+    async run(ctx, { query, location_ids, include_inactive }) {
+      const q = term(query);
+      if (q.length < 2) throw bad('Give at least two letters to search for.');
+      const scope = scopeFor(ctx.actor, location_ids);
+      const pat = `*${q.split(' ').join('*')}*`;
+      const or = ['name', 'client_name', 'address', 'number'].map(c => `${c}.ilike.${pat}`).join(',');
+      const rows = await ctx.db.get(
+        `jobs?select=id,jn_id,name,number,client_name,address,status,stage,record_type,location_id,jn_updated&or=(${enc(or)})`
+        + (include_inactive ? '' : '&is_active=eq.true') + locationFilter('location_id', scope) + '&order=jn_updated.desc.nullslast&limit=8');
+      const jobs = [];
+      for (const j of rows || []) {
+        jobs.push({ id: j.id, name: j.name, number: j.number, customer: j.client_name, address: j.address, status: j.status, stage: j.stage, type: j.record_type, location: await nameOf(ctx, j.location_id) });
+      }
+      return { data: { jobs }, sources: jobs.map(j => ({ kind: 'job', id: j.id, label: j.name || j.customer || 'Job' })) };
+    },
+  },
+  {
+    name: 'count_jobs',
+    perm: 'view_jobs',
+    description: 'Count jobs. With no statuses it returns the count per JobNimbus status (and per stage), so use that first to see which status names exist. "In progress" is the status named "In Progress" unless the person means the whole production stage ("In Production").',
+    parameters: {
+      type: 'object',
+      properties: {
+        statuses: { type: 'array', items: { type: 'string' }, description: 'Exact JobNimbus status names to count.' },
+        stage: { type: 'string', description: 'Workflow stage, e.g. "Lead", "In Production", "Account Receivable", "Completed".' },
+        record_type: { type: 'string', description: 'Job type, e.g. "Mitigation", "Contents", "Testing". Defaults to all.' },
+        location_ids: LOCATION_IDS,
+      },
+      additionalProperties: false,
+    },
+    async run(ctx, { statuses, stage, record_type, location_ids }) {
+      const scope = scopeFor(ctx.actor, location_ids);
+      let f = 'is_active=eq.true' + locationFilter('location_id', scope);
+      if (record_type) f += `&record_type=eq.${enc(term(record_type))}`;
+      if (stage) f += `&stage=eq.${enc(term(stage))}`;
+      const list = (Array.isArray(statuses) ? statuses : []).map(term).filter(Boolean);
+      const defs = [{ kind: 'definition', label: 'Active jobs synced from JobNimbus, counted by status' }];
+      if (list.length) {
+        const total = await ctx.db.count(`jobs?${f}&status=in.(${list.map(s => `"${enc(s)}"`).join(',')})`);
+        return { data: { count: total, statuses: list, stage: stage || null, record_type: record_type || 'all' }, sources: defs };
+      }
+      const rows = await ctx.db.getAll(`jobs?select=status,stage&${f}`, 20);
+      const byStatus = {}, byStage = {};
+      for (const r of rows) {
+        byStatus[r.status || 'No status'] = (byStatus[r.status || 'No status'] || 0) + 1;
+        byStage[r.stage || 'No stage'] = (byStage[r.stage || 'No stage'] || 0) + 1;
+      }
+      return { data: { total: rows.length, by_status: byStatus, by_stage: byStage, record_type: record_type || 'all' }, sources: defs };
+    },
+  },
+  {
+    name: 'get_job',
+    perm: 'view_jobs',
+    description: 'One job\'s details: customer, address, status, dates, loss info, sales rep, when it was last monitored and its open visits. Needs a job id from find_jobs.',
+    parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false },
+    async run(ctx, { job_id }) {
+      if (!isUuid(job_id)) throw bad('job_id must come from find_jobs.');
+      const rows = await ctx.db.get(`jobs?id=eq.${job_id}&select=id,jn_id,name,number,client_name,client_phone,address,status,stage,record_type,location_id,claim_number,insurer,insurance_type,adjuster_name,date_loss,date_start,date_end,demo_date,loss_type,water_category,water_class,sales_rep,status_changed_at,jn_created,description`);
+      const j = rows && rows[0];
+      if (!j || !inScope(ctx.actor, j.location_id)) throw new ToolError('not_found', 'No job with that id is visible to this person.');
+      const [mon, visits] = await Promise.all([
+        ctx.db.get(`job_last_monitored?job_id=eq.${job_id}&select=last_monitored`).catch(() => []),
+        ctx.db.get(`inspections?job_id=eq.${job_id}&status=in.(scheduled,in_progress)&select=id,task_type,scheduled_date,slot_start_min,slot_end_min,status,assigned_to_ids&order=scheduled_date&limit=10`).catch(() => []),
+      ]);
+      const names = await profileNames(ctx, (visits || []).flatMap(v => v.assigned_to_ids || []));
+      return {
+        data: {
+          job: { ...j, location: await nameOf(ctx, j.location_id), location_id: undefined },
+          last_monitored: (mon && mon[0] && mon[0].last_monitored) || null,
+          open_visits: (visits || []).map(v => ({ id: v.id, type: v.task_type, date: v.scheduled_date, window: slotLabel(v.slot_start_min, v.slot_end_min), status: v.status, techs: (v.assigned_to_ids || []).map(id => names.get(String(id)) || 'Unknown') })),
+        },
+        sources: [{ kind: 'job', id: j.id, label: j.name || j.client_name || 'Job' }],
+      };
+    },
+  },
+  {
+    name: 'list_visits',
+    perm: ['manage_schedule', 'view_my_day'],
+    description: 'Scheduled visits (inspection, monitor, demo, closeout, …) in a date range, with arrival window and assigned techs. People without the Schedule permission only get their own visits. Use it for "what is on Thursday", "my day", and to see which windows are taken before suggesting a free one.',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: { type: 'string', description: 'First day, YYYY-MM-DD.' },
+        to: { type: 'string', description: 'Last day, YYYY-MM-DD (at most 14 days after from).' },
+        task_type: { type: 'string', enum: ['inspection', 'monitor', 'demo', 'closeout', 'other'] },
+        person_id: { type: 'string', description: 'Only visits assigned to this person (id from find_people).' },
+        location_ids: LOCATION_IDS,
+        include_done: { type: 'boolean', description: 'Also return completed and cancelled visits.' },
+      },
+      required: ['from', 'to'], additionalProperties: false,
+    },
+    async run(ctx, { from, to, task_type, person_id, location_ids, include_done }) {
+      if (!isDay(from) || !isDay(to) || to < from) throw bad('from and to must be YYYY-MM-DD with to on or after from.');
+      if ((Date.parse(to) - Date.parse(from)) / 864e5 > 14) throw bad('Ask for at most 14 days at a time.');
+      const scope = scopeFor(ctx.actor, location_ids);
+      const ownOnly = !can(ctx.actor, 'manage_schedule');
+      const who = ownOnly ? ctx.actor.id : (isUuid(person_id) ? person_id : null);
+      let f = `scheduled_date=gte.${from}&scheduled_date=lte.${to}` + locationFilter('location_id', scope);
+      if (task_type) f += `&task_type=eq.${enc(task_type)}`;
+      if (!include_done) f += '&status=in.(scheduled,in_progress)';
+      if (who) f += `&assigned_to_ids=cs.{${who}}`;
+      const rows = await ctx.db.get(`inspections?select=id,job_id,scheduled_date,slot_start_min,slot_end_min,scheduled_time,task_type,task_label,status,assigned_to_ids,location_id,route_seq&${f}&order=scheduled_date,slot_start_min.nullslast&limit=200`);
+      const jobIds = [...new Set((rows || []).map(r => r.job_id).filter(isUuid))];
+      const jobs = jobIds.length ? await ctx.db.get(`jobs?select=id,name,client_name,address&id=in.(${jobIds.join(',')})`) : [];
+      const jobBy = new Map((jobs || []).map(j => [j.id, j]));
+      const names = await profileNames(ctx, (rows || []).flatMap(v => v.assigned_to_ids || []));
+      const visits = [];
+      for (const v of rows || []) {
+        const j = jobBy.get(v.job_id) || {};
+        visits.push({
+          id: v.id, date: v.scheduled_date, window: slotLabel(v.slot_start_min, v.slot_end_min) || v.scheduled_time || 'no window',
+          type: v.task_label || v.task_type, status: v.status, job: j.name || j.client_name || null, job_id: v.job_id, address: j.address || null,
+          techs: (v.assigned_to_ids || []).map(id => names.get(String(id)) || 'Unknown'), location: await nameOf(ctx, v.location_id),
+        });
+      }
+      return { data: { visits, count: visits.length, own_visits_only: ownOnly }, sources: [{ kind: 'definition', label: `Schedule, ${from} to ${to}` }] };
+    },
+  },
+  {
+    name: 'count_photos',
+    perm: 'view_jobs',
+    description: 'How many photos were taken in DryOps in a date range, per person, optionally for one person or one job. Photos uploaded straight into JobNimbus have no author on record and are not counted.',
+    parameters: {
+      type: 'object',
+      properties: { from: { type: 'string', description: 'YYYY-MM-DD' }, to: { type: 'string', description: 'YYYY-MM-DD' }, person_id: { type: 'string' }, job_id: { type: 'string' } },
+      required: ['from', 'to'], additionalProperties: false,
+    },
+    async run(ctx, { from, to, person_id, job_id }) {
+      if (!isDay(from) || !isDay(to) || to < from) throw bad('from and to must be YYYY-MM-DD with to on or after from.');
+      const scope = scopeFor(ctx.actor);
+      // Denver wall-clock day → UTC range. Good to the hour for a daily count.
+      let f = `taken_at=gte.${from}T07:00:00Z&taken_at=lt.${nextDay(to)}T07:00:00Z`;
+      if (isUuid(person_id)) f += `&taken_by=eq.${person_id}`;
+      if (isUuid(job_id)) f += `&job_id=eq.${job_id}`;
+      const rows = await ctx.db.getAll(`photos?select=taken_by,jobs!inner(location_id)&${f}${locationFilter('jobs.location_id', scope)}`, 20);
+      const tally = new Map();
+      for (const r of rows) tally.set(r.taken_by || 'unknown', (tally.get(r.taken_by || 'unknown') || 0) + 1);
+      const names = await profileNames(ctx, [...tally.keys()]);
+      const per = [...tally.entries()].map(([id, n]) => ({ person: names.get(String(id)) || 'Unknown', photos: n })).sort((a, b) => b.photos - a.photos);
+      return {
+        data: { total: rows.length, per_person: per.slice(0, 30), from, to },
+        sources: [{ kind: 'definition', label: 'Photos taken in DryOps (by upload time, Mountain time). JobNimbus-only photos are not counted.' }],
+      };
+    },
+  },
+  {
+    name: 'conversion_by_month',
+    perm: ['view_stats', 'view_executive'],
+    description: 'Leads, landed jobs and the conversion rate per location per month, for the last N months including this one. Also returns invoiced, collected and calls per month.',
+    parameters: { type: 'object', properties: { months: { type: 'integer', minimum: 1, maximum: 24, description: 'How many months back, counting the current month.' }, location_ids: LOCATION_IDS }, required: ['months'], additionalProperties: false },
+    async run(ctx, { months, location_ids }) {
+      const n = Math.min(24, Math.max(1, Math.floor(num(months)) || 3));
+      const scope = scopeFor(ctx.actor, location_ids);
+      const start = addMonths(ctx.today.slice(0, 7), -(n - 1));
+      const rows = await ctx.db.rpc('exec_monthly_trends', { p_start: `${start}-01T07:00:00Z` });
+      const mine = (rows || []).filter(r => scope.all || scope.ids.includes(String(r.location_id)));
+      const out = mine.map(r => ({
+        month: String(r.month).slice(0, 7), location: r.location_name, leads: num(r.leads), landed: num(r.landed),
+        conversion_pct: num(r.leads) ? Math.round((num(r.landed) / num(r.leads)) * 1000) / 10 : null,
+        invoiced: money(r.invoiced), collected: money(r.collected), calls: num(r.calls),
+      }));
+      const leads = out.reduce((s, r) => s + r.leads, 0), landed = out.reduce((s, r) => s + r.landed, 0);
+      return {
+        data: { rows: out.slice(0, 120), combined: { leads, landed, conversion_pct: leads ? Math.round((landed / leads) * 1000) / 10 : null }, current_month_is_partial: true },
+        sources: [{ kind: 'definition', label: 'Conversion = landed ÷ leads. Leads: active jobs created that month. Landed: jobs now in In Production, Account Receivable or Completed. Collected = payments minus credit memos.' }],
+      };
+    },
+  },
+  {
+    name: 'cash_flow',
+    perm: 'view_financials',
+    description: 'Money in, money out and net per month from NetSuite, combined for the chosen locations and per set of books. Use for cashflow questions.',
+    parameters: { type: 'object', properties: { from_month: { type: 'string', description: 'YYYY-MM' }, to_month: { type: 'string', description: 'YYYY-MM' }, location_ids: LOCATION_IDS }, required: ['from_month', 'to_month'], additionalProperties: false },
+    async run(ctx, { from_month, to_month, location_ids }) {
+      if (!isMonth(from_month) || !isMonth(to_month) || to_month < from_month) throw bad('Months must be YYYY-MM with to_month on or after from_month.');
+      const { subs, scope } = await subsidiariesFor(ctx, to_month, location_ids);
+      if (!subs.length) return { data: { months: [], note: 'No NetSuite books are mapped to these locations for this person.' } };
+      const from = monthStart(from_month), to = monthStart(to_month);
+      const shape = (rows) => (rows || []).map(r => ({ month: String(r.month).slice(0, 7), cash_in: money(r.cash_in), cash_out: money(r.cash_out), net: money(num(r.cash_in) - num(r.cash_out)) }));
+      const combined = shape(await ctx.db.rpc('financial_flow', { p_from: from, p_to: to, p_subsidiary_ids: subs.map(s => s.subsidiary_id) }));
+      const each = [];
+      if (subs.length > 1 && subs.length <= 6) {
+        for (const s of subs) each.push({ books: s.subsidiary_name, months: shape(await ctx.db.rpc('financial_flow', { p_from: from, p_to: to, p_subsidiary_ids: [s.subsidiary_id] })) });
+      }
+      return {
+        data: { books: subs.map(s => s.subsidiary_name), combined, per_books: each, locations_not_visible: scope.dropped.length },
+        sources: [{ kind: 'definition', label: 'Cash in and cash out as posted in NetSuite for the month. Months with nothing posted are absent.' }],
+      };
+    },
+  },
+  {
+    name: 'card_spend',
+    perm: 'view_financials',
+    description: 'Company card (Pex) spend for a month from NetSuite: per cardholder, or one cardholder\'s total, top merchants and the charges the rules flagged as unusual. Cardholder names are as written on the card feed.',
+    parameters: { type: 'object', properties: { month: { type: 'string', description: 'YYYY-MM' }, cardholder: { type: 'string', description: 'Part of the cardholder name. Omit for the per-person list.' }, location_ids: LOCATION_IDS }, required: ['month'], additionalProperties: false },
+    async run(ctx, { month, cardholder, location_ids }) {
+      if (!isMonth(month)) throw bad('month must be YYYY-MM.');
+      const { subs } = await subsidiariesFor(ctx, month, location_ids);
+      if (!subs.length) return { data: { cardholders: [], note: 'No NetSuite books are mapped to these locations for this person.' } };
+      const ids = subs.map(s => s.subsidiary_id);
+      const holders = (await ctx.db.rpc('card_cardholders', { p_month: monthStart(month), p_subsidiary_ids: ids })) || [];
+      const src = [{ kind: 'definition', label: `Card charges posted in NetSuite for ${month}. Flags come from the card review rules.` }];
+      const q = term(cardholder).toLowerCase();
+      if (!q) {
+        return { data: { month, cardholders: holders.slice(0, 40).map(h => ({ name: h.cardholder, spend: money(h.spend), charges: num(h.charges), flagged: num(h.flagged), vendor_card: !!h.vendor_card })) }, sources: src };
+      }
+      const match = holders.filter(h => q.split(' ').every(w => String(h.cardholder || '').toLowerCase().includes(w)));
+      if (match.length !== 1) {
+        return { data: { month, matches: match.map(h => h.cardholder), note: match.length ? 'More than one cardholder matches; ask which one.' : 'No cardholder with that name had charges this month.' }, sources: src };
+      }
+      const h = match[0];
+      const tx = (await ctx.db.rpc('card_transactions_list', { p_month: monthStart(month), p_subsidiary_ids: ids, p_cardholder: h.cardholder, p_flagged_only: false })) || [];
+      const merchants = new Map();
+      for (const t of tx) merchants.set(t.merchant || 'Unknown', (merchants.get(t.merchant || 'Unknown') || 0) + num(t.amount));
+      const flagged = tx.filter(t => Array.isArray(t.flags) && t.flags.length);
+      return {
+        data: {
+          month, cardholder: h.cardholder, spend: money(h.spend), charges: tx.length,
+          top_merchants: [...merchants.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([merchant, amount]) => ({ merchant, amount: money(amount) })),
+          flagged: flagged.slice(0, 20).map(t => ({ date: String(t.at).slice(0, 10), merchant: t.merchant, amount: money(t.amount), why: t.flags, review: t.review_status || 'not reviewed' })),
+          flagged_total: flagged.length, rows_capped: tx.length >= 1000,
+        },
+        sources: src,
+      };
+    },
+  },
+  {
+    name: 'count_calls',
+    perm: ['view_call_tracking', 'view_wash_hands'],
+    description: 'Inbound CallRail calls in a date range: total, answered, missed (voicemail counts as missed), first-time callers and calls from Google ads, per location. This is call volume, not what Google charged for.',
+    parameters: { type: 'object', properties: { from: { type: 'string', description: 'YYYY-MM-DD' }, to: { type: 'string', description: 'YYYY-MM-DD' }, location_ids: LOCATION_IDS }, required: ['from', 'to'], additionalProperties: false },
+    async run(ctx, { from, to, location_ids }) {
+      if (!isDay(from) || !isDay(to) || to < from) throw bad('from and to must be YYYY-MM-DD with to on or after from.');
+      if ((Date.parse(to) - Date.parse(from)) / 864e5 > 92) throw bad('Ask for at most three months at a time.');
+      const scope = scopeFor(ctx.actor, location_ids);
+      const rows = await ctx.db.getAll(
+        `calls?select=location_id,answered,voicemail,first_call,is_google_ads&direction=eq.inbound&start_time=gte.${from}T07:00:00Z&start_time=lt.${nextDay(to)}T07:00:00Z${locationFilter('location_id', scope)}`, 30);
+      const per = new Map();
+      for (const c of rows) {
+        const k = c.location_id || 'unassigned';
+        const t = per.get(k) || { calls: 0, answered: 0, missed: 0, first_time: 0, google_ads: 0 };
+        t.calls++;
+        if (c.answered && !c.voicemail) t.answered++; else t.missed++;
+        if (c.first_call) t.first_time++;
+        if (c.is_google_ads) t.google_ads++;
+        per.set(k, t);
+      }
+      const out = [];
+      for (const [id, t] of per) out.push({ location: id === 'unassigned' ? 'Not assigned to a location' : (await nameOf(ctx, id)) || 'Other', ...t });
+      const total = out.reduce((s, r) => ({ calls: s.calls + r.calls, answered: s.answered + r.answered, missed: s.missed + r.missed, first_time: s.first_time + r.first_time, google_ads: s.google_ads + r.google_ads }), { calls: 0, answered: 0, missed: 0, first_time: 0, google_ads: 0 });
+      return { data: { from, to, total, per_location: out.sort((a, b) => b.calls - a.calls).slice(0, 60), rows_capped: rows.length >= 30000 }, sources: [{ kind: 'definition', label: 'Inbound CallRail calls by start time (Mountain time). Voicemail counts as missed.' }] };
+    },
+  },
+];
+
+const BY_NAME = new Map(TOOLS.map(t => [t.name, t]));
+
+// What the model is shown: only the tools this person may use.
+function toolsFor(actor) {
+  return TOOLS.filter(t => can(actor, t.perm)).map(t => ({ name: t.name, description: t.description, parameters: t.parameters }));
+}
+
+function clipResult(obj) {
+  const s = JSON.stringify(obj);
+  return s.length <= MAX_RESULT_CHARS ? s : s.slice(0, MAX_RESULT_CHARS) + '… [result cut for length; ask a narrower question]';
+}
+
+// Never throws. Returns { ok, result (string for the model), sources, denied }.
+async function runTool(ctx, name, args) {
+  const tool = BY_NAME.get(name);
+  if (!tool) return { ok: false, result: JSON.stringify({ error: 'unknown_tool' }), sources: [] };
+  // Gate 1, re-checked on every call: the model being shown a tool is not what grants it.
+  if (!can(ctx.actor, tool.perm)) {
+    return { ok: false, denied: true, result: JSON.stringify({ error: 'no_access', message: 'This person does not have access to that information. Say so plainly and suggest they ask an admin. Do not guess or estimate.' }), sources: [] };
+  }
+  try {
+    const out = await tool.run(ctx, args && typeof args === 'object' ? args : {});
+    return { ok: true, result: clipResult(out.data), sources: out.sources || [] };
+  } catch (err) {
+    if (err instanceof ToolError) return { ok: false, result: JSON.stringify({ error: err.code, message: err.message }), sources: [] };
+    console.error(`[dory] tool ${name} failed:`, err.message);
+    return { ok: false, result: JSON.stringify({ error: 'failed', message: 'That lookup failed. Tell the person it could not be read right now; do not make up a number.' }), sources: [] };
+  }
+}
+
+module.exports = { TOOLS, toolsFor, runTool, ToolError, term, addMonths, slotLabel };

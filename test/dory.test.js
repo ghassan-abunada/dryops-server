@@ -1,0 +1,331 @@
+// Dory: access rules, tools, budget, model wire shapes and the answer loop.
+// Run: npm test
+const test = require('node:test');
+const assert = require('node:assert');
+const { ROLE_DEFAULTS, ROLES, resolvePermissions, buildActor, can, scopeFor, locationFilter } = require('../dory/actor');
+const { TOOLS, toolsFor, runTool } = require('../dory/tools');
+const { mergeSettings, checkBudget } = require('../dory/budget');
+const { toAnthropic, fromAnthropic, toOpenAI, fromOpenAI, toGemini, fromGemini, costUsd, makeModel } = require('../dory/models');
+const { answer, historyFromRows, FALLBACK } = require('../dory/engine');
+const { buildSystem } = require('../dory/prompt');
+const { denverBounds } = require('../dory');
+
+const LOC_A = '11111111-1111-1111-1111-111111111111';
+const LOC_B = '22222222-2222-2222-2222-222222222222';
+const profile = (role, extra = {}) => ({ id: `id-${role}`, role, full_name: `Test ${role}`, location_ids: [LOC_A], ...extra });
+const actorOf = (role, extra) => buildActor(profile(role, extra));
+
+// A database double that records every path and answers from a table.
+function fakeDb(answers = {}) {
+  const calls = [];
+  const reply = (key, path) => { calls.push(path); const a = Object.entries(answers).find(([k]) => path.startsWith(k)); return a ? a[1] : []; };
+  return {
+    calls,
+    get: async (p) => reply('get', p),
+    getAll: async (p) => reply('getAll', p),
+    count: async (p) => { calls.push(p); return 7; },
+    rpc: async (fn, args) => { calls.push(`rpc:${fn}:${JSON.stringify(args)}`); return answers[`rpc:${fn}`] || []; },
+  };
+}
+const ctxFor = (actor, db = fakeDb()) => ({ actor, db, today: '2026-12-01' });
+
+// ── Permissions ───────────────────────────────────────────────────────────────
+test('permission defaults match the app fixture and cover every role', () => {
+  assert.deepStrictEqual(ROLES, ['admin', 'owner', 'executive', 'expansion_manager', 'technician', 'technician_2']);
+  for (const r of ROLES) assert.strictEqual(ROLE_DEFAULTS[r].use_dory, true);
+  assert.strictEqual(ROLE_DEFAULTS.admin.manage_dory, true);
+  assert.strictEqual(ROLE_DEFAULTS.owner.manage_dory, false);
+});
+
+test('a custom role\'s switches override the base role, and can never grant commissions', () => {
+  const p = resolvePermissions('owner', { view_financials: false, view_messages: false, view_commissions: true });
+  assert.strictEqual(p.view_financials, false);
+  assert.strictEqual(p.view_messages, false);
+  assert.strictEqual(p.view_commissions, false);
+  assert.strictEqual(p.view_jobs, true);
+});
+
+test('referral partners, unknown roles and demo logins get no actor', () => {
+  assert.strictEqual(buildActor(profile('lead_source')), null);
+  assert.strictEqual(buildActor(profile('nonsense')), null);
+  assert.strictEqual(buildActor(profile('owner', { is_demo: true })), null);
+  assert.strictEqual(buildActor(null), null);
+});
+
+test('owners are held to their own locations; admins and executives are company-wide', () => {
+  const owner = actorOf('owner');
+  assert.deepStrictEqual(scopeFor(owner), { ids: [LOC_A], dropped: [] });
+  assert.deepStrictEqual(scopeFor(owner, [LOC_A, LOC_B]), { ids: [LOC_A], dropped: [LOC_B] });
+  assert.deepStrictEqual(scopeFor(owner, [LOC_B]), { ids: [], dropped: [LOC_B] });
+  assert.strictEqual(scopeFor(actorOf('admin')).all, true);
+  assert.strictEqual(scopeFor(actorOf('executive')).all, true);
+  assert.deepStrictEqual(scopeFor(actorOf('admin'), [LOC_B]).ids, [LOC_B]);
+});
+
+test('an empty scope filters to nothing, never to everything', () => {
+  assert.strictEqual(locationFilter('location_id', { all: true }), '');
+  assert.match(locationFilter('location_id', { ids: [] }), /in\.\("00000000-0000-0000-0000-000000000000"\)/);
+  assert.match(locationFilter('location_id', { ids: [LOC_A] }), new RegExp(`in\\.\\("${LOC_A}"\\)`));
+});
+
+// ── The deny matrix: every role × every tool ─────────────────────────────────
+const EXPECT = {
+  // tool: roles that may call it with the built-in defaults
+  find_locations: ROLES,
+  find_people: ROLES,
+  find_jobs: ['admin', 'owner', 'expansion_manager', 'technician', 'technician_2'],
+  count_jobs: ['admin', 'owner', 'expansion_manager', 'technician', 'technician_2'],
+  get_job: ['admin', 'owner', 'expansion_manager', 'technician', 'technician_2'],
+  list_visits: ['admin', 'owner', 'technician', 'technician_2'],
+  count_photos: ['admin', 'owner', 'expansion_manager', 'technician', 'technician_2'],
+  conversion_by_month: ['admin', 'owner', 'executive', 'expansion_manager'],
+  cash_flow: ['admin', 'owner', 'executive', 'expansion_manager'],
+  card_spend: ['admin', 'owner', 'executive', 'expansion_manager'],
+  count_calls: ['admin', 'executive', 'expansion_manager'],
+};
+
+test('every tool is in the matrix', () => {
+  assert.deepStrictEqual(TOOLS.map(t => t.name).sort(), Object.keys(EXPECT).sort());
+});
+
+for (const tool of Object.keys(EXPECT)) {
+  for (const role of ROLES) {
+    const allowed = EXPECT[tool].includes(role);
+    test(`${role} ${allowed ? 'may' : 'may NOT'} call ${tool}`, async () => {
+      const actor = actorOf(role);
+      assert.strictEqual(toolsFor(actor).some(t => t.name === tool), allowed, 'what the model is shown');
+      const db = fakeDb();
+      const r = await runTool(ctxFor(actor, db), tool, { query: 'ab', from: '2026-12-01', to: '2026-12-01', months: 3, month: '2026-11', from_month: '2026-11', to_month: '2026-11', job_id: LOC_A });
+      if (allowed) assert.notStrictEqual(r.denied, true);
+      else {
+        assert.strictEqual(r.denied, true);
+        assert.match(r.result, /no_access/);
+        assert.strictEqual(db.calls.length, 0, 'a denied tool must not touch the database');
+      }
+    });
+  }
+}
+
+test('a custom role with Financials off loses the money tools even on the owner tier', async () => {
+  const pm = actorOf('owner', { app_roles: { permissions: { view_financials: false } } });
+  assert.strictEqual(toolsFor(pm).some(t => t.name === 'cash_flow'), false);
+  const r = await runTool(ctxFor(pm), 'cash_flow', { from_month: '2026-11', to_month: '2026-11' });
+  assert.strictEqual(r.denied, true);
+});
+
+test('a model that calls a tool it was never shown is still refused', async () => {
+  const r = await runTool(ctxFor(actorOf('technician')), 'card_spend', { month: '2026-11' });
+  assert.strictEqual(r.denied, true);
+});
+
+// ── Location scoping inside the tools ────────────────────────────────────────
+test('find_jobs adds the owner\'s location filter and none for an admin', async () => {
+  const dbO = fakeDb(); await runTool(ctxFor(actorOf('owner'), dbO), 'find_jobs', { query: 'Mark Sanchez' });
+  assert.ok(dbO.calls.some(p => p.startsWith('jobs?') && p.includes(`location_id=in.("${LOC_A}")`)));
+  const dbA = fakeDb(); await runTool(ctxFor(actorOf('admin'), dbA), 'find_jobs', { query: 'Mark Sanchez' });
+  assert.ok(dbA.calls.some(p => p.startsWith('jobs?') && !p.includes('location_id=in.')));
+});
+
+test('an owner asking about another location gets nothing from it', async () => {
+  const db = fakeDb();
+  await runTool(ctxFor(actorOf('owner'), db), 'count_jobs', { statuses: ['In Progress'], location_ids: [LOC_B] });
+  const path = db.calls.find(p => p.startsWith('jobs?'));
+  assert.match(path, /00000000-0000-0000-0000-000000000000/);
+  assert.ok(!path.includes(LOC_B));
+});
+
+test('search text cannot break out of the filter', async () => {
+  const db = fakeDb();
+  await runTool(ctxFor(actorOf('admin'), db), 'find_jobs', { query: 'x),location_id.neq.(1' });
+  const path = decodeURIComponent(db.calls.find(p => p.startsWith('jobs?')));
+  assert.ok(!/neq\.\(/.test(path));
+});
+
+test('get_job hides a job outside the asker\'s locations', async () => {
+  const db = fakeDb({ get: [{ id: LOC_A, name: 'Hotel', location_id: LOC_B }] });
+  const r = await runTool(ctxFor(actorOf('owner'), db), 'get_job', { job_id: LOC_A });
+  assert.match(r.result, /not_found/);
+});
+
+test('a technician only ever lists their own visits', async () => {
+  const db = fakeDb();
+  const tech = actorOf('technician');
+  await runTool(ctxFor(tech, db), 'list_visits', { from: '2026-12-01', to: '2026-12-02', person_id: LOC_B });
+  const path = db.calls.find(p => p.startsWith('inspections?'));
+  assert.ok(path.includes(`assigned_to_ids=cs.{${tech.id}}`));
+  assert.ok(!path.includes(LOC_B));
+});
+
+test('conversion_by_month drops other locations\' rows for an owner and computes the rate', async () => {
+  const rows = [
+    { month: '2026-11-01', location_id: LOC_A, location_name: 'A1 Tulsa', leads: 40, landed: 10, invoiced: 0, collected: 0, calls: 0 },
+    { month: '2026-11-01', location_id: LOC_B, location_name: 'Other', leads: 100, landed: 90, invoiced: 0, collected: 0, calls: 0 },
+  ];
+  const r = await runTool(ctxFor(actorOf('owner'), fakeDb({ 'rpc:exec_monthly_trends': rows })), 'conversion_by_month', { months: 3 });
+  const data = JSON.parse(r.result);
+  assert.strictEqual(data.rows.length, 1);
+  assert.strictEqual(data.rows[0].conversion_pct, 25);
+  assert.strictEqual(data.combined.leads, 40);
+});
+
+test('card_spend asks which cardholder when the name is ambiguous', async () => {
+  const db = fakeDb({
+    'rpc:financial_locations': [{ subsidiary_id: 3, subsidiary_name: 'A1 Tulsa LLC', location_ids: [LOC_A] }],
+    'rpc:card_cardholders': [{ cardholder: 'Caleb Stone', spend: 10 }, { cardholder: 'Caleb Reed', spend: 20 }],
+  });
+  const r = await runTool(ctxFor(actorOf('owner'), db), 'card_spend', { month: '2026-11', cardholder: 'caleb' });
+  assert.deepStrictEqual(JSON.parse(r.result).matches, ['Caleb Stone', 'Caleb Reed']);
+});
+
+test('a tool failure never throws and never invents data', async () => {
+  const db = fakeDb(); db.get = async () => { throw new Error('boom'); };
+  const r = await runTool(ctxFor(actorOf('admin'), db), 'find_jobs', { query: 'abc' });
+  assert.strictEqual(r.ok, false);
+  assert.match(r.result, /failed/);
+});
+
+// ── Budget ───────────────────────────────────────────────────────────────────
+test('daily cap, monthly budget and heavy-task rules', () => {
+  const s = mergeSettings(null);
+  assert.strictEqual(checkBudget(s, 'technician', { questionsToday: 29, monthSpendUsd: 0 }).allowed, true);
+  const capped = checkBudget(s, 'technician', { questionsToday: 30, monthSpendUsd: 0 });
+  assert.strictEqual(capped.allowed, false); assert.strictEqual(capped.reason, 'daily_cap');
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 30, monthSpendUsd: 0 }).allowed, true);
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 1, monthSpendUsd: 240 }).alert, true);
+  const over = checkBudget(s, 'owner', { questionsToday: 1, monthSpendUsd: 300 });
+  assert.strictEqual(over.allowed, true); assert.strictEqual(over.tier, 'cheap_only');
+  assert.strictEqual(checkBudget(s, 'technician', { questionsToday: 0 }, { heavy: true }).reason, 'heavy_role');
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 5 }, { heavy: true }).reason, 'heavy_quota');
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 0, monthSpendUsd: 301 }, { heavy: true }).reason, 'budget');
+  assert.strictEqual(checkBudget(mergeSettings({ enabled: false }), 'admin', {}).reason, 'off');
+  assert.strictEqual(mergeSettings({ daily_caps: { technician: 5 } }).daily_caps.owner, 200);
+});
+
+test('cost: fresh, cached and output tokens priced separately; unknown models err high', () => {
+  assert.ok(Math.abs(costUsd('claude-haiku-5-5', { input: 8000, cached: 22000, output: 1200 }) - 0.00162) < 1e-6);
+  assert.ok(costUsd('some-new-model', { input: 1e6 }) >= 2);
+});
+
+// ── Model wire shapes ────────────────────────────────────────────────────────
+const convo = [
+  { role: 'user', text: 'How many jobs in progress?' },
+  { role: 'assistant', text: '', toolCalls: [{ id: 't1', name: 'count_jobs', args: { statuses: ['In Progress'] } }, { id: 't2', name: 'find_locations', args: {} }] },
+  { role: 'tool', toolCallId: 't1', name: 'count_jobs', result: '{"count":7}' },
+  { role: 'tool', toolCallId: 't2', name: 'find_locations', result: '{"locations":[]}' },
+];
+const toolDefs = [{ name: 'count_jobs', description: 'Count jobs', parameters: { type: 'object', properties: {} } }];
+
+test('anthropic: tool results share one user message; the shared prompt prefix is the cached block', () => {
+  const a = toAnthropic({ system: 'SHAREDperson', systemPrefixChars: 6, messages: convo, tools: toolDefs });
+  assert.deepStrictEqual(a.system.map(b => b.text), ['SHARED', 'person']);
+  assert.ok(a.system[0].cache_control && !a.system[1].cache_control);
+  assert.strictEqual(a.messages.length, 3);
+  assert.deepStrictEqual(a.messages[2].content.map(b => b.tool_use_id), ['t1', 't2']);
+  assert.strictEqual(a.tools[0].input_schema.type, 'object');
+  const r = fromAnthropic({ content: [{ type: 'text', text: 'Seven.' }, { type: 'tool_use', id: 'x', name: 'count_jobs', input: { a: 1 } }], usage: { input_tokens: 5, cache_read_input_tokens: 9, output_tokens: 2 } });
+  assert.strictEqual(r.text, 'Seven.'); assert.deepStrictEqual(r.toolCalls, [{ id: 'x', name: 'count_jobs', args: { a: 1 } }]);
+  assert.deepStrictEqual(r.usage, { input: 5, cached: 9, cacheWrite: 0, output: 2 });
+});
+
+test('openai-compatible: system first, arguments as JSON text, cached tokens split out', () => {
+  const o = toOpenAI({ system: 'S', messages: convo, tools: toolDefs });
+  assert.strictEqual(o.messages[0].role, 'system');
+  assert.strictEqual(o.messages[2].tool_calls[0].function.arguments, '{"statuses":["In Progress"]}');
+  assert.strictEqual(o.messages[3].tool_call_id, 't1');
+  const r = fromOpenAI({ choices: [{ message: { content: null, tool_calls: [{ id: 'c', function: { name: 'count_jobs', arguments: '{bad' } }] } }], usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 80 }, completion_tokens: 4 } });
+  assert.deepStrictEqual(r.toolCalls, [{ id: 'c', name: 'count_jobs', args: {} }]);
+  assert.deepStrictEqual(r.usage, { input: 20, cached: 80, cacheWrite: 0, output: 4 });
+});
+
+test('gemini: model role, function responses grouped, thought signature carried back', () => {
+  const withSig = [convo[0], { role: 'assistant', text: '', toolCalls: [{ id: 't1', name: 'count_jobs', args: {}, meta: { thoughtSignature: 'sig' } }] }, convo[2]];
+  const g = toGemini({ messages: withSig, tools: toolDefs });
+  assert.strictEqual(g.contents[1].role, 'model');
+  assert.strictEqual(g.contents[1].parts[0].thoughtSignature, 'sig');
+  assert.strictEqual(g.contents[2].parts[0].functionResponse.name, 'count_jobs');
+  const r = fromGemini({ candidates: [{ content: { parts: [{ functionCall: { name: 'count_jobs', args: {} }, thoughtSignature: 's2' }, { text: 'hidden', thought: true }] } }], usageMetadata: { promptTokenCount: 50, cachedContentTokenCount: 10, candidatesTokenCount: 3, thoughtsTokenCount: 2 } });
+  assert.strictEqual(r.toolCalls[0].meta.thoughtSignature, 's2'); assert.strictEqual(r.text, '');
+  assert.deepStrictEqual(r.usage, { input: 40, cached: 10, cacheWrite: 0, output: 5 });
+});
+
+test('a model spec must name a known provider', () => {
+  assert.throws(() => makeModel('haiku'), /provider:model/);
+  assert.throws(() => makeModel('acme:model-1'), /unknown provider/);
+});
+
+// ── The answer loop ──────────────────────────────────────────────────────────
+function scripted(replies) {
+  const seen = [];
+  return { seen, chat: async (req) => { seen.push(req); return replies[Math.min(seen.length - 1, replies.length - 1)]; } };
+}
+const usage = { input: 10, cached: 0, cacheWrite: 0, output: 5 };
+
+test('answer: runs the tool, feeds the result back, returns text with sources and summed usage', async () => {
+  const model = scripted([
+    { text: '', toolCalls: [{ id: 'a', name: 'count_jobs', args: { statuses: ['In Progress'] } }], usage },
+    { text: 'You have 7 jobs in progress.', toolCalls: [], usage },
+  ]);
+  const out = await answer({ model, system: 'S', history: [{ role: 'user', text: 'How many jobs in progress?' }], ctx: ctxFor(actorOf('owner')) });
+  assert.strictEqual(out.text, 'You have 7 jobs in progress.');
+  assert.strictEqual(out.toolCalls, 1);
+  assert.strictEqual(out.usage.input, 20);
+  assert.strictEqual(model.seen[1].messages[2].role, 'tool');
+  assert.match(model.seen[1].messages[2].result, /"count":7/);
+  assert.strictEqual(out.sources[0].kind, 'definition');
+  assert.deepStrictEqual(out.steps.map(s => s.role), ['assistant', 'tool', 'assistant']);
+});
+
+test('answer: a denied tool is counted and the model is told there is no access', async () => {
+  const model = scripted([
+    { text: '', toolCalls: [{ id: 'a', name: 'cash_flow', args: { from_month: '2026-01', to_month: '2026-01' } }], usage },
+    { text: "You don't have access to financials.", toolCalls: [], usage },
+  ]);
+  const out = await answer({ model, system: 'S', history: [{ role: 'user', text: 'cashflow?' }], ctx: ctxFor(actorOf('technician')) });
+  assert.strictEqual(out.denied, 1);
+  assert.match(model.seen[1].messages[2].result, /no_access/);
+  assert.ok(!model.seen[0].tools.some(t => t.name === 'cash_flow'));
+});
+
+test('answer: a model that never stops calling tools is cut off', async () => {
+  const model = scripted([{ text: '', toolCalls: [{ id: 'a', name: 'find_locations', args: {} }], usage }]);
+  const out = await answer({ model, system: 'S', history: [{ role: 'user', text: 'x' }], ctx: ctxFor(actorOf('admin')), maxRounds: 3 });
+  assert.strictEqual(out.text, FALLBACK);
+  assert.deepStrictEqual(model.seen[2].tools, []);
+});
+
+test('history replay starts on a user turn and drops a half-stored tool turn', () => {
+  const rows = [
+    { role: 'assistant', text: 'orphan' },
+    { role: 'user', text: 'q1' },
+    { role: 'assistant', text: '', tool_calls: [{ id: 'a', name: 'x', args: {} }] },
+    { role: 'tool', tool_call_id: 'a', tool_name: 'x', text: '{}' },
+    { role: 'assistant', text: 'a1' },
+    { role: 'user', text: 'q2' },
+    { role: 'assistant', text: '', tool_calls: [{ id: 'b', name: 'x', args: {} }] },
+  ];
+  const h = historyFromRows(rows);
+  assert.deepStrictEqual(h.map(m => m.role), ['user', 'assistant', 'tool', 'assistant', 'user']);
+});
+
+// ── Prompt and time ──────────────────────────────────────────────────────────
+test('the shared prompt prefix is identical for two different people', () => {
+  const k = [{ kind: 'term', title: 'Collected', body: 'Payments minus credit memos.' }, { kind: 'rule', body: 'Never quote a price.' }];
+  const a = buildSystem({ actor: actorOf('owner'), knowledge: k, today: '2026-12-01', weekday: 'Tuesday', locationNames: ['A1 Tulsa'] });
+  const b = buildSystem({ actor: actorOf('technician'), knowledge: k, today: '2026-12-01', weekday: 'Tuesday', memory: [{ fact: 'Prefers tables' }] });
+  assert.strictEqual(a.prefixChars, b.prefixChars);
+  assert.strictEqual(a.system.slice(0, a.prefixChars), b.system.slice(0, b.prefixChars));
+  assert.match(a.system, /Never quote a price/);
+  assert.match(a.system, /Sees: A1 Tulsa/);
+  assert.match(b.system, /Prefers tables/);
+  assert.ok(!a.system.includes('Prefers tables'));
+});
+
+test('Denver day and month boundaries, winter and summer', () => {
+  const w = denverBounds(new Date('2026-12-02T03:30:00Z')); // 8:30pm Dec 1 MST
+  assert.strictEqual(w.today, '2026-12-01');
+  assert.strictEqual(w.dayStart, '2026-12-01T07:00:00.000Z');
+  assert.strictEqual(w.monthStart, '2026-12-01T07:00:00.000Z');
+  const s = denverBounds(new Date('2026-07-15T18:00:00Z')); // noon MDT
+  assert.strictEqual(s.today, '2026-07-15');
+  assert.strictEqual(s.dayStart, '2026-07-15T06:00:00.000Z');
+});
