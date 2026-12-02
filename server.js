@@ -7680,6 +7680,10 @@ require('./lsaProfileSync')(app, {
 // Dory, the in-app assistant (dory/index.js): answers as the asker through
 // typed, permission-gated tools; history, rules and usage live in Postgres so
 // the model (DORY_MODEL_FAST / DORY_MODEL_STRONG = provider:model) is swappable.
+// Arrive / leave at job sites: phones report crossing the fences of the day's
+// scheduled jobs, even with the app closed (arrivals.js).
+require('./arrivals')(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch });
+
 require('./dory')(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push: pushSender, jnGet: jnGetJson });
 
 app.listen(PORT, () => {
