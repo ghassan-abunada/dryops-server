@@ -82,7 +82,7 @@ function userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, token, fetchImpl = fetch
 }
 
 module.exports = function mountDory(app, deps) {
-  const { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push } = deps;
+  const { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push, jnGet } = deps;
   const busy = new Set(); // one question at a time per person
   const modelCache = new Map();
 
@@ -101,6 +101,16 @@ module.exports = function mountDory(app, deps) {
     }
     const res = await suiteql({ ...nsCred, q, limit: 200 });
     return res.items || [];
+  }
+
+  // A job's notes, live from JobNimbus: people's notes of the last 12 months, newest first.
+  async function jnNotes(jnId) {
+    const { fetchActivities, isHuman, plainNote } = require('../noteReader');
+    const since = Math.floor(Date.now() / 1000) - 365 * 86400;
+    const acts = await fetchActivities({ jnGet, tag: 'dory' }, [jnId], since, { jn_requests: 0 });
+    return acts.filter(isHuman)
+      .sort((a, b) => (b.date_created || 0) - (a.date_created || 0))
+      .map(a => ({ date: new Date((a.date_created || 0) * 1000).toISOString().slice(0, 10), by: a.created_by_name || null, kind: a.record_type_name || null, text: plainNote(a.note).slice(0, 700) }));
   }
 
   function modelFor(spec) {
@@ -206,20 +216,27 @@ module.exports = function mountDory(app, deps) {
 
       const fastSpec = settings.model_fast || process.env.DORY_MODEL_FAST || DEFAULT_FAST;
       const strongSpec = settings.model_strong || process.env.DORY_MODEL_STRONG || DEFAULT_STRONG;
-      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), netsuite: process.env.NETSUITE_ENC_KEY ? netsuiteQuery : null, today: bounds.today };
+      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), netsuite: process.env.NETSUITE_ENC_KEY ? netsuiteQuery : null, jnNotes: jnGet ? jnNotes : null, deepAllowed: settings.heavy_roles.includes(actor.role), today: bounds.today };
+      // One deep analysis per question: checked when Dory first reaches for a deep tool.
+      const deepGate = async () => { const g = checkBudget(settings, actor.role, usage, { heavy: true }); return { ok: g.allowed, message: g.message }; };
+      const strongForDeep = strongSpec !== fastSpec ? modelFor(strongSpec) : null;
       let spec = fastSpec, tier = 'fast', out;
       const fast = modelFor(fastSpec);
       if (!fast) return res.status(503).json({ error: 'Dory is not set up yet: the model key is missing on the server.' });
       try {
-        out = await answer({ model: fast, system, systemPrefixChars: prefixChars, history, ctx });
+        out = await answer({ model: fast, strongModel: strongForDeep, deepGate, system, systemPrefixChars: prefixChars, history, ctx });
       } catch (err) {
         // The cheap model failed outright: one retry on the strong one, unless the budget is spent.
         const strong = gate.tier === 'normal' && strongSpec !== fastSpec ? modelFor(strongSpec) : null;
         if (!strong) throw err;
         console.warn('[dory] fast model failed, retrying on strong:', err.message);
         spec = strongSpec; tier = 'strong';
-        out = await answer({ model: strong, system, systemPrefixChars: prefixChars, history, ctx });
+        ctx.gaps = [];
+        out = await answer({ model: strong, deepGate, system, systemPrefixChars: prefixChars, history, ctx });
+        out.usageBy = { fast: { input: 0, cached: 0, cacheWrite: 0, output: 0 }, strong: out.usage };
       }
+      // A deep analysis ran its later rounds on the strong model.
+      if (out.deep && strongForDeep && tier === 'fast') { spec = strongSpec; tier = 'deep'; }
 
       // Persist the turn in the neutral shape. Tool rows keep the model's replay
       // intact; the last assistant row is what the person sees.
@@ -234,12 +251,12 @@ module.exports = function mountDory(app, deps) {
         });
         if (isFinal) finalRow = row;
       }
-      const model = spec.split(':').slice(1).join(':');
-      const cost = costUsd(model, out.usage);
+      const modelName = (s) => s.split(':').slice(1).join(':');
+      const cost = costUsd(modelName(fastSpec), out.usageBy.fast) + costUsd(modelName(strongSpec), out.usageBy.strong);
       await sbInsert('dory_usage', {
         user_id: actor.id, thread_id: threadId, message_id: finalRow && finalRow.id, model: spec, tier,
         input_tokens: out.usage.input + out.usage.cacheWrite, cached_tokens: out.usage.cached, output_tokens: out.usage.output,
-        cost_usd: cost, heavy: false, tool_calls: out.toolCalls, denied: out.denied, prompt_version: PROMPT_VERSION,
+        cost_usd: cost, heavy: !!out.deep, tool_calls: out.toolCalls, denied: out.denied, prompt_version: PROMPT_VERSION,
         question: text.slice(0, 300), gap: out.gap || null, failed: out.failed || 0,
       }).catch(err => console.error('[dory] usage insert', err.message));
       sbPatch('dory_threads', `id=eq.${threadId}`, { updated_at: new Date().toISOString() }).catch(() => {});
@@ -285,6 +302,7 @@ module.exports = function mountDory(app, deps) {
       const p = (prefs && prefs[0]) || {};
       res.json({
         enabled: settings.enabled, remaining_today: gate.remainingToday, blocked: gate.allowed ? null : gate.message,
+        deep_remaining_today: settings.heavy_roles.includes(req.actor.role) ? Math.max(0, settings.heavy_daily_quota - usage.heavyToday) : 0,
         notice_seen: !!p.notice_seen_at, learning_enabled: p.learning_enabled !== false, can_manage: can(req.actor, 'manage_dory'),
       });
     } catch (err) { fail(res, err, 'me'); }

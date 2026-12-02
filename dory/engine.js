@@ -7,9 +7,9 @@
 //   answer({ model, system, history, ctx, maxRounds }) →
 //     { text, sources, usage, steps: [neutral messages to persist], toolCalls, denied }
 
-const { toolsFor, runTool } = require('./tools');
+const { toolsFor, runTool, isDeepTool } = require('./tools');
 
-const MAX_ROUNDS = 6;
+const MAX_ROUNDS = 8;
 const MAX_PARALLEL_CALLS = 6;
 const FALLBACK = "I couldn't finish that one. Try asking it a little more narrowly.";
 
@@ -28,31 +28,47 @@ function dedupeSources(list) {
   return out.slice(0, 8);
 }
 
-async function answer({ model, system, systemPrefixChars = 0, history, ctx, maxRounds = MAX_ROUNDS, maxTokens = 1500 }) {
-  const tools = toolsFor(ctx.actor);
+// Deep analysis: the first time the model reaches for a deep tool (datasets,
+// live notes, NetSuite detail) `deepGate` is asked once. Allowed → the rest of
+// the question runs on `strongModel` and counts as one deep analysis. Refused
+// → those calls answer with the reason and the question stays a normal one.
+async function answer({ model, strongModel, deepGate, system, systemPrefixChars = 0, history, ctx, maxRounds = MAX_ROUNDS, maxTokens = 1500 }) {
+  const tools = toolsFor(ctx.actor, { deep: ctx.deepAllowed !== false });
   const messages = history.slice();
   const steps = [];
+  const usageBy = { fast: { input: 0, cached: 0, cacheWrite: 0, output: 0 }, strong: { input: 0, cached: 0, cacheWrite: 0, output: 0 } };
   const usage = { input: 0, cached: 0, cacheWrite: 0, output: 0 };
   const sources = [];
-  let toolCalls = 0, denied = 0, failed = 0;
+  let toolCalls = 0, denied = 0, failed = 0, deep = false, deepRefused = null;
+  let active = model, tier = 'fast';
   // note_gap (dory/tools.js) writes here: what Dory could not answer, for Settings → Dory.
   if (!Array.isArray(ctx.gaps)) ctx.gaps = [];
   const gap = () => (ctx.gaps.length ? ctx.gaps.join(' | ').slice(0, 500) : null);
+  const done = (text) => ({ text, sources: dedupeSources(sources), usage, usageBy, steps, toolCalls, denied, failed, gap: gap(), deep });
 
   for (let round = 0; round < maxRounds; round++) {
     // On the last round the tools are withheld so the model must answer.
     const last = round === maxRounds - 1;
-    const r = await model.chat({ system, systemPrefixChars, messages, tools: last ? [] : tools, maxTokens });
-    addUsage(usage, r.usage);
+    const r = await active.chat({ system, systemPrefixChars, messages, tools: last ? [] : tools, maxTokens: deep ? Math.max(maxTokens, 2500) : maxTokens });
+    addUsage(usage, r.usage); addUsage(usageBy[tier], r.usage);
     const calls = last ? [] : (r.toolCalls || []).slice(0, MAX_PARALLEL_CALLS);
     if (!calls.length) {
       const text = (r.text || '').trim() || FALLBACK;
       steps.push({ role: 'assistant', text });
-      return { text, sources: dedupeSources(sources), usage, steps, toolCalls, denied, failed, gap: gap() };
+      return done(text);
     }
     const turn = { role: 'assistant', text: r.text || '', toolCalls: calls };
     messages.push(turn); steps.push(turn);
-    const results = await Promise.all(calls.map(c => runTool(ctx, c.name, c.args)));
+    if (!deep && deepRefused === null && calls.some(c => isDeepTool(c.name))) {
+      const gate = deepGate ? await deepGate() : { ok: true };
+      if (gate && gate.ok) { deep = true; if (strongModel) { active = strongModel; tier = 'strong'; } }
+      else deepRefused = (gate && gate.message) || 'Deep analysis is not available right now.';
+    }
+    const results = await Promise.all(calls.map(c => (
+      isDeepTool(c.name) && !deep
+        ? { ok: false, result: JSON.stringify({ error: 'not_available', message: `${deepRefused} Tell the person that plainly and answer with the quick lookups if they cover it.` }), sources: [] }
+        : runTool(ctx, c.name, c.args)
+    )));
     calls.forEach((c, i) => {
       const res = results[i];
       if (c.name !== 'note_gap') toolCalls++;
@@ -64,7 +80,8 @@ async function answer({ model, system, systemPrefixChars = 0, history, ctx, maxR
     });
   }
   steps.push({ role: 'assistant', text: FALLBACK });
-  return { text: FALLBACK, sources: dedupeSources(sources), usage, steps, toolCalls, denied, failed: failed + 1, gap: gap() };
+  failed += 1;
+  return done(FALLBACK);
 }
 
 // Stored rows → the neutral history a model adapter replays. Keeps tool calls
