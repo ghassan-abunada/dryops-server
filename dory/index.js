@@ -514,6 +514,13 @@ module.exports = function mountDory(app, deps) {
       });
     } catch (err) { fail(res, err, 'admin thread'); }
   });
+
+  // Speaking and listening (dory/voice.js).
+  require('./voice')(app, {
+    withActor, loadSettings, usageFor, denverBounds, modelFor, sbGet, sbInsert, sbPatch, fail,
+    makeRateLimiter: require('../homeowner').makeRateLimiter,
+    fastSpec: (settings) => settings.model_fast || process.env.DORY_MODEL_FAST || DEFAULT_FAST,
+  });
 };
 
 module.exports.denverBounds = denverBounds;
