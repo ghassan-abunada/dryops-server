@@ -70,6 +70,10 @@ test('an empty scope filters to nothing, never to everything', () => {
 
 // ── The deny matrix: every role × every tool ─────────────────────────────────
 const EXPECT = {
+  describe_data: ROLES,
+  query_data: ROLES,
+  job_notes: ['admin', 'owner', 'expansion_manager', 'technician', 'technician_2'],
+  netsuite_transactions: ['admin', 'owner', 'executive', 'expansion_manager'],
   note_gap: ROLES,
   // tool: roles that may call it with the built-in defaults
   find_locations: ROLES,
@@ -278,7 +282,8 @@ test('check_payment_in_bank: no exact amount → searches NetSuite by the custom
 test('job_payments totals what JobNimbus recorded', async () => {
   const { ctx } = payCtx(actorOf('owner'), () => []);
   const d = JSON.parse((await runTool(ctx, 'job_payments', { job_id: LOC_A })).result);
-  assert.strictEqual(d.payments_total, 22977.65);
+  assert.strictEqual(d.collected_total, 22977.65);
+  assert.strictEqual(d.payments[0].kind, 'payment');
   assert.strictEqual(d.payments[0].date, '2026-11-16');
 });
 
@@ -339,6 +344,151 @@ test('needs a look: one item per question, reasons merged, old rows get their qu
   assert.strictEqual(items[1].missing, 'no lookup');
 });
 
+// ── Deep analysis: the query builder ─────────────────────────────────────────
+const { buildQuery, catalogFor, QueryError } = require('../dory/query');
+const { DATASETS } = require('../dory/datasets');
+
+test('query: grouped by month with a filtered measure, scoped to the owner\'s locations', () => {
+  const q = buildQuery(actorOf('owner'), {
+    dataset: 'jobs',
+    group_by: [{ column: 'created_at', bucket: 'month' }, 'lead_type'],
+    measures: [{ fn: 'count', as: 'leads' }, { fn: 'count', as: 'landed', where: [{ column: 'landed', op: 'eq', value: true }] }, { fn: 'sum', column: 'invoice_total' }],
+    filters: [{ column: 'job_type', op: 'eq', value: 'Mitigation' }, { column: 'created_at', op: 'gte', value: '2026-09-01' }],
+    order_by: [{ by: 'leads', dir: 'desc' }], limit: 50,
+  });
+  assert.strictEqual(q.grouped, true);
+  assert.deepStrictEqual(q.columns, ['created_at_month', 'lead_type', 'leads', 'landed', 'sum_invoice_total']);
+  assert.ok(q.sql.startsWith('select date_trunc(\'month\', ("created_at" at time zone \'America/Denver\'))::date as "created_at_month"'));
+  assert.ok(q.sql.includes(`from dory."jobs" where ("location_id" in ('${LOC_A}')) and (lower("job_type"::text) = lower('Mitigation'))`));
+  assert.ok(q.sql.includes('count(*) filter (where ("landed" = true)) as "landed"'));
+  assert.ok(q.sql.endsWith('group by 1, 2 order by "leads" desc nulls last limit 51'));
+});
+
+test('query: an admin gets no location filter; an owner with no locations gets nothing', () => {
+  assert.ok(!buildQuery(actorOf('admin'), { dataset: 'calls', measures: [{ fn: 'count' }] }).sql.includes('location_id'));
+  assert.ok(buildQuery(actorOf('owner', { location_ids: [] }), { dataset: 'jobs', measures: [{ fn: 'count' }] }).sql.includes('where (false)'));
+});
+
+test('query: detail rows are capped and a moment prints in local time', () => {
+  const q = buildQuery(actorOf('admin'), { dataset: 'calls', select: ['location_name', 'started_at', 'caller'], order_by: [{ by: 'started_at', dir: 'desc' }], limit: 9999 });
+  assert.strictEqual(q.limit, 200);
+  assert.ok(q.sql.includes('to_char(("started_at" at time zone \'America/Denver\'), \'YYYY-MM-DD HH24:MI\') as "started_at"'));
+  assert.ok(q.sql.endsWith('limit 201'));
+});
+
+test('query: nothing the model types is ever run as SQL', () => {
+  const admin = actorOf('admin');
+  const q = buildQuery(admin, { dataset: 'jobs', select: ['job_name'], filters: [{ column: 'customer', op: 'eq', value: "x'); drop table jobs; --" }, { column: 'job_name', op: 'contains', value: "50%_off' or 1=1" }] });
+  assert.ok(q.sql.includes("lower('x''); drop table jobs; --')"));
+  assert.ok(q.sql.includes("ilike '%50\\%\\_off'' or 1=1%'"));
+  const bad = (spec, re) => assert.throws(() => buildQuery(admin, spec), (e) => e instanceof QueryError && re.test(e.message));
+  bad({ dataset: 'profiles', select: ['id'] }, /Unknown dataset/);
+  bad({ dataset: 'jobs', select: ['client_phone'] }, /Unknown column/);
+  bad({ dataset: 'jobs', select: ['job_name; select 1'] }, /Unknown column/);
+  bad({ dataset: 'jobs', measures: [{ fn: 'count', as: 'x"; drop' }] }, /"as" must be/);
+  bad({ dataset: 'jobs', measures: [{ fn: 'pg_sleep', column: 'job_id' }] }, /fn: one of/);
+  bad({ dataset: 'jobs', select: ['job_name'], filters: [{ column: 'days_in_status', op: 'gt', value: '1; select 1' }] }, /needs a number/);
+  bad({ dataset: 'jobs', select: ['job_name'], filters: [{ column: 'created_at', op: 'gte', value: "2026-01-01' or '1'='1" }] }, /needs a date/);
+  bad({ dataset: 'jobs', select: ['job_name'], filters: [{ column: 'status', op: 'raw', value: '1' }] }, /Unknown filter op/);
+  bad({ dataset: 'jobs', group_by: [{ column: 'created_at', bucket: 'month); drop' }], measures: [{ fn: 'count' }] }, /Unknown bucket/);
+  bad({ dataset: 'jobs', group_by: ['status'], measures: [{ fn: 'count' }], order_by: [{ by: '1; select 1' }] }, /not one of the outputs/);
+});
+
+test('query: permissions hide datasets and money columns', () => {
+  const tech = actorOf('technician');
+  assert.deepStrictEqual(catalogFor(tech).map(d => d.dataset), ['jobs', 'status_changes']);
+  assert.ok(!catalogFor(tech)[0].columns.some(c => c.startsWith('invoice_total')));
+  assert.throws(() => buildQuery(tech, { dataset: 'jobs', select: ['invoice_due'] }), /Unknown column/);
+  assert.throws(() => buildQuery(tech, { dataset: 'payments', measures: [{ fn: 'count' }] }), /NO_ACCESS/);
+  assert.ok(catalogFor(actorOf('owner'))[0].columns.some(c => c.startsWith('invoice_total')));
+  const noMoney = actorOf('owner', { app_roles: { permissions: { view_financials: false, view_collections: false, view_estimates: false } } });
+  assert.ok(!catalogFor(noMoney).some(d => ['invoices', 'payments', 'collections'].includes(d.dataset)));
+});
+
+test('the catalog never offers phone numbers, emails or pay', () => {
+  for (const d of DATASETS) {
+    assert.ok(d.scope === 'location_id' && d.columns.some(c => c[0] === 'location_id'), `${d.name} is location scoped`);
+    for (const c of d.columns) assert.ok(!/(^|_)(phone|email)(_|$)|commission|payroll|bank|salary/i.test(c[0]), `${d.name}.${c[0]}`);
+  }
+});
+
+test('query_data runs the built query through dory_exec and flags a cut list', async () => {
+  const svc = fakeDb();
+  svc.rpc = async (fn, args) => { svc.calls.push(`${fn}:${args.p_sql}`); return Array.from({ length: 4 }, (_, i) => ({ status: `S${i}`, count: i })); };
+  const r = await runTool(ctxFor(actorOf('owner'), fakeDb(), svc), 'query_data', { dataset: 'jobs', group_by: ['status'], measures: [{ fn: 'count' }], limit: 3 });
+  const d = JSON.parse(r.result);
+  assert.strictEqual(d.row_count, 3);
+  assert.strictEqual(d.truncated, true);
+  assert.ok(svc.calls[0].startsWith('dory_exec:select "status" as "status", count(*) as "count" from dory."jobs"'));
+  const denied = await runTool(ctxFor(actorOf('technician'), fakeDb(), svc), 'query_data', { dataset: 'payments', measures: [{ fn: 'count' }] });
+  assert.match(denied.result, /no_access/);
+  const fixable = await runTool(ctxFor(actorOf('owner'), fakeDb(), svc), 'query_data', { dataset: 'jobs', select: ['nope'] });
+  assert.match(fixable.result, /Unknown column/);
+});
+
+test('deep analysis: the first deep tool asks the gate once and moves to the strong model', async () => {
+  const fast = scripted([{ text: '', toolCalls: [{ id: 'd', name: 'describe_data', args: {} }], usage }]);
+  const strong = scripted([{ text: 'Here is the trend.', toolCalls: [], usage: { input: 100, cached: 0, cacheWrite: 0, output: 50 } }]);
+  let asked = 0;
+  const out = await answer({ model: fast, strongModel: strong, deepGate: async () => { asked++; return { ok: true }; }, system: 'S', history: [{ role: 'user', text: 'trend?' }], ctx: ctxFor(actorOf('owner')) });
+  assert.strictEqual(asked, 1);
+  assert.strictEqual(out.deep, true);
+  assert.strictEqual(out.text, 'Here is the trend.');
+  assert.strictEqual(fast.seen.length, 1); assert.strictEqual(strong.seen.length, 1);
+  assert.deepStrictEqual([out.usageBy.fast.input, out.usageBy.strong.input], [10, 100]);
+  assert.match(strong.seen[0].messages[2].result, /"dataset":"jobs"/);
+});
+
+test('deep analysis: refused by the quota, the question stays a normal one', async () => {
+  const fast = scripted([
+    { text: '', toolCalls: [{ id: 'd', name: 'query_data', args: { dataset: 'jobs', measures: [{ fn: 'count' }] } }], usage },
+    { text: "You've used today's deep analyses.", toolCalls: [], usage },
+  ]);
+  const strong = scripted([{ text: 'never', toolCalls: [], usage }]);
+  const svc = fakeDb();
+  const out = await answer({ model: fast, strongModel: strong, deepGate: async () => ({ ok: false, message: "You've used today's 10 document reviews." }), system: 'S', history: [{ role: 'user', text: 'x' }], ctx: ctxFor(actorOf('owner'), fakeDb(), svc) });
+  assert.strictEqual(out.deep, false);
+  assert.strictEqual(strong.seen.length, 0);
+  assert.strictEqual(svc.calls.length, 0, 'a refused deep tool reads nothing');
+  assert.match(fast.seen[1].messages[2].result, /not_available/);
+});
+
+test('roles without deep analysis are never shown its tools', () => {
+  const tech = actorOf('technician');
+  assert.ok(toolsFor(tech).some(t => t.name === 'query_data'));
+  assert.ok(!toolsFor(tech, { deep: false }).some(t => ['query_data', 'describe_data', 'job_notes', 'netsuite_transactions'].includes(t.name)));
+  assert.ok(toolsFor(tech, { deep: false }).some(t => t.name === 'find_jobs'));
+});
+
+test('a credit memo is not looked for in the bank', async () => {
+  const db = fakeDb({ jobs: [payJob], payments: [{ amount: 22977.65, jn_created: '2026-11-16T19:00:00+00:00', method_id: -1 }] });
+  const ctx = ctxFor(actorOf('admin'), db, fakeDb({ netsuite_subsidiary_map: [{ subsidiary_id: 7, subsidiary_name: 'A1 Dallas LLC' }] }));
+  let asked = 0; ctx.netsuite = async () => { asked++; return []; };
+  const d = JSON.parse((await runTool(ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
+  assert.match(d.note, /credit memos/);
+  assert.strictEqual(d.credit_memos[0].amount, 22977.65);
+  assert.strictEqual(asked, 0);
+  const p = JSON.parse((await runTool(ctx, 'job_payments', { job_id: LOC_A })).result);
+  assert.strictEqual(p.collected_total, 0);
+  assert.strictEqual(p.credit_memos_total, 22977.65);
+});
+
+test('job_notes reads people\'s notes for a visible job only; netsuite_transactions totals by account', async () => {
+  const db = fakeDb({ jobs: [{ ...payJob, jn_id: 'jn1' }], locations: [{ id: LOC_A, name: 'A1 Dallas' }] });
+  const ctx = ctxFor(actorOf('owner'), db, fakeDb());
+  ctx.jnNotes = async (id) => [{ date: '2026-11-20', by: 'Tarik', text: `note for ${id}` }];
+  assert.strictEqual(JSON.parse((await runTool(ctx, 'job_notes', { job_id: LOC_A })).result).notes[0].text, 'note for jn1');
+  const other = ctxFor(actorOf('owner', { location_ids: [LOC_B] }), db, fakeDb()); other.jnNotes = ctx.jnNotes;
+  assert.match((await runTool(other, 'job_notes', { job_id: LOC_A })).result, /not_found/);
+
+  const fin = fakeDb({ 'rpc:financial_locations': [{ subsidiary_id: 7, subsidiary_name: 'A1 Dallas LLC', location_ids: [LOC_A] }] });
+  const nctx = ctxFor(actorOf('owner'), fin, fakeDb());
+  const seen = []; nctx.netsuite = async (q) => { seen.push(q); return [{ account: '6100 Advertising', accttype: 'Expense', amount: 1200.5, n: 4 }, { account: '4000 Sales', accttype: 'Income', amount: -9000, n: 9 }]; };
+  const d = JSON.parse((await runTool(nctx, 'netsuite_transactions', { from: '2026-11-01', to: '2026-11-30', kind: 'all', account_contains: "adv'; drop" })).result);
+  assert.deepStrictEqual(d.rows.map(r => [r.account, r.amount]), [['4000 Sales', 9000], ['6100 Advertising', 1200.5]]);
+  assert.ok(seen[0].includes('tl.subsidiary IN (7)') && seen[0].includes("LIKE '%ADV DROP%'") && !seen[0].includes("';"));
+});
+
 // ── Budget ───────────────────────────────────────────────────────────────────
 test('daily cap, monthly budget and heavy-task rules', () => {
   const s = mergeSettings(null);
@@ -350,7 +500,8 @@ test('daily cap, monthly budget and heavy-task rules', () => {
   const over = checkBudget(s, 'owner', { questionsToday: 1, monthSpendUsd: 300 });
   assert.strictEqual(over.allowed, true); assert.strictEqual(over.tier, 'cheap_only');
   assert.strictEqual(checkBudget(s, 'technician', { questionsToday: 0 }, { heavy: true }).reason, 'heavy_role');
-  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 5 }, { heavy: true }).reason, 'heavy_quota');
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 9 }, { heavy: true }).allowed, true);
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 10 }, { heavy: true }).reason, 'heavy_quota');
   assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 0, monthSpendUsd: 301 }, { heavy: true }).reason, 'budget');
   assert.strictEqual(checkBudget(mergeSettings({ enabled: false }), 'admin', {}).reason, 'off');
   assert.strictEqual(mergeSettings({ daily_caps: { technician: 5 } }).daily_caps.owner, 200);

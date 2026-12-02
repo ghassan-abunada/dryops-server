@@ -7675,7 +7675,7 @@ require('./lsaProfileSync')(app, {
 // Dory, the in-app assistant (dory/index.js): answers as the asker through
 // typed, permission-gated tools; history, rules and usage live in Postgres so
 // the model (DORY_MODEL_FAST / DORY_MODEL_STRONG = provider:model) is swappable.
-require('./dory')(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push: pushSender });
+require('./dory')(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push: pushSender, jnGet: jnGetJson });
 
 app.listen(PORT, () => {
   console.log(`\n✓ A1 Drying Log running at http://localhost:${PORT}\n`);

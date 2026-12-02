@@ -12,7 +12,7 @@ const DEFAULTS = {
   daily_caps: { technician: 30, technician_2: 30, expansion_manager: 100, executive: 200, owner: 200, admin: 200 },
   monthly_budget_usd: 300,
   alert_pct: 80,
-  heavy_daily_quota: 5,
+  heavy_daily_quota: 10,
   heavy_roles: ['admin', 'owner', 'executive', 'expansion_manager'],
 };
 
