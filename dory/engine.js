@@ -8,6 +8,7 @@
 //     { text, sources, usage, steps: [neutral messages to persist], toolCalls, denied }
 
 const { toolsFor, runTool, isDeepTool } = require('./tools');
+const { stepsLine } = require('./progress');
 
 const MAX_ROUNDS = 8;
 const MAX_PARALLEL_CALLS = 6;
@@ -32,7 +33,10 @@ function dedupeSources(list) {
 // live notes, NetSuite detail) `deepGate` is asked once. Allowed → the rest of
 // the question runs on `strongModel` and counts as one deep analysis. Refused
 // → those calls answer with the reason and the question stays a normal one.
-async function answer({ model, strongModel, deepGate, system, systemPrefixChars = 0, history, ctx, maxRounds = MAX_ROUNDS, maxTokens = 1500 }) {
+// `onStep(text)` is told, in plain words, what is happening (dory/progress.js); the app shows it.
+async function answer({ model, strongModel, deepGate, system, systemPrefixChars = 0, history, ctx, maxRounds = MAX_ROUNDS, maxTokens = 1500, onStep }) {
+  const say = (text) => { if (onStep && text) { try { onStep(text); } catch { /* showing progress must never break an answer */ } } };
+  const names = new Map(); // job id → name, from what earlier lookups found
   const tools = toolsFor(ctx.actor, { deep: ctx.deepAllowed !== false });
   const messages = history.slice();
   const steps = [];
@@ -49,6 +53,7 @@ async function answer({ model, strongModel, deepGate, system, systemPrefixChars 
   for (let round = 0; round < maxRounds; round++) {
     // On the last round the tools are withheld so the model must answer.
     const last = round === maxRounds - 1;
+    say(round === 0 ? 'Reading your question' : 'Working out the answer');
     const r = await active.chat({ system, systemPrefixChars, messages, tools: last ? [] : tools, maxTokens: deep ? Math.max(maxTokens, 2500) : maxTokens });
     addUsage(usage, r.usage); addUsage(usageBy[tier], r.usage);
     const calls = last ? [] : (r.toolCalls || []).slice(0, MAX_PARALLEL_CALLS);
@@ -61,9 +66,10 @@ async function answer({ model, strongModel, deepGate, system, systemPrefixChars 
     messages.push(turn); steps.push(turn);
     if (!deep && deepRefused === null && calls.some(c => isDeepTool(c.name))) {
       const gate = deepGate ? await deepGate() : { ok: true };
-      if (gate && gate.ok) { deep = true; if (strongModel) { active = strongModel; tier = 'strong'; } }
+      if (gate && gate.ok) { deep = true; say('Starting a deeper analysis'); if (strongModel) { active = strongModel; tier = 'strong'; } }
       else deepRefused = (gate && gate.message) || 'Deep analysis is not available right now.';
     }
+    say(stepsLine(calls, names));
     const results = await Promise.all(calls.map(c => (
       isDeepTool(c.name) && !deep
         ? { ok: false, result: JSON.stringify({ error: 'not_available', message: `${deepRefused} Tell the person that plainly and answer with the quick lookups if they cover it.` }), sources: [] }
@@ -74,7 +80,7 @@ async function answer({ model, strongModel, deepGate, system, systemPrefixChars 
       if (c.name !== 'note_gap') toolCalls++;
       if (res.denied) denied++;
       if (res.failed) failed++;
-      if (res.ok) sources.push(...res.sources);
+      if (res.ok) { sources.push(...res.sources); for (const s of res.sources) if (s && s.kind === 'job' && s.id && s.label) names.set(String(s.id), s.label); }
       const msg = { role: 'tool', toolCallId: c.id, name: c.name, result: res.result };
       messages.push(msg); steps.push(msg);
     });

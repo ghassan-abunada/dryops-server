@@ -84,6 +84,7 @@ function userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, token, fetchImpl = fetch
 module.exports = function mountDory(app, deps) {
   const { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push, jnGet } = deps;
   const busy = new Set(); // one question at a time per person
+  const progress = require('./progress').makeProgress(); // what the question in flight is doing
   const modelCache = new Map();
 
   // Read-only SuiteQL against NetSuite with the credentials the Financials sync
@@ -165,12 +166,19 @@ module.exports = function mountDory(app, deps) {
   const fail = (res, err, what) => { console.error(`[dory] ${what}:`, err.message); res.status(500).json({ error: 'Something went wrong. Try again.' }); };
 
   // ── Ask ────────────────────────────────────────────────────────────────────
+  // What the question in flight is doing, for the "Looking that up" line. Mine only.
+  app.get('/dory/progress', withActor(), (req, res) => {
+    res.json(progress.get(req.actor.id) || { current: null, done: [] });
+  });
+
   app.post('/dory/messages', withActor(), async (req, res) => {
     const actor = req.actor;
     const text = String((req.body && req.body.text) || '').trim().slice(0, MAX_QUESTION_CHARS);
     if (!text) return res.status(400).json({ error: 'Type a question first.' });
     if (busy.has(actor.id)) return res.status(429).json({ error: 'Dory is still answering your last question.' });
     busy.add(actor.id);
+    progress.start(actor.id);
+    const onStep = (t) => progress.step(actor.id, t);
     try {
       const bounds = denverBounds();
       const [settings, usage] = await Promise.all([loadSettings(), usageFor(actor.id, bounds)]);
@@ -224,7 +232,7 @@ module.exports = function mountDory(app, deps) {
       const fast = modelFor(fastSpec);
       if (!fast) return res.status(503).json({ error: 'Dory is not set up yet: the model key is missing on the server.' });
       try {
-        out = await answer({ model: fast, strongModel: strongForDeep, deepGate, system, systemPrefixChars: prefixChars, history, ctx });
+        out = await answer({ model: fast, strongModel: strongForDeep, deepGate, system, systemPrefixChars: prefixChars, history, ctx, onStep });
       } catch (err) {
         // The cheap model failed outright: one retry on the strong one, unless the budget is spent.
         const strong = gate.tier === 'normal' && strongSpec !== fastSpec ? modelFor(strongSpec) : null;
@@ -232,7 +240,7 @@ module.exports = function mountDory(app, deps) {
         console.warn('[dory] fast model failed, retrying on strong:', err.message);
         spec = strongSpec; tier = 'strong';
         ctx.gaps = [];
-        out = await answer({ model: strong, deepGate, system, systemPrefixChars: prefixChars, history, ctx });
+        out = await answer({ model: strong, deepGate, system, systemPrefixChars: prefixChars, history, ctx, onStep });
         out.usageBy = { fast: { input: 0, cached: 0, cacheWrite: 0, output: 0 }, strong: out.usage };
       }
       // A deep analysis ran its later rounds on the strong model.
@@ -272,6 +280,7 @@ module.exports = function mountDory(app, deps) {
       fail(res, err, 'ask');
     } finally {
       busy.delete(actor.id);
+      progress.end(actor.id);
     }
   });
 
