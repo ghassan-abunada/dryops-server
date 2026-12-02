@@ -635,3 +635,51 @@ test('Denver day and month boundaries, winter and summer', () => {
   assert.strictEqual(s.today, '2026-07-15');
   assert.strictEqual(s.dayStart, '2026-07-15T06:00:00.000Z');
 });
+
+// ── Saying what it is doing (dory/progress.js) ───────────────────────────────
+{
+  const { stepLabel, stepsLine, makeProgress } = require('../dory/progress');
+
+  test('progress: each lookup is worded in plain words, never with an id', () => {
+    assert.strictEqual(stepLabel('cash_flow', { from_month: '2026-11', to_month: '2026-11', location_ids: ['a', 'b'] }), 'Adding up cash in and out, Nov 2026 across 2 locations');
+    assert.strictEqual(stepLabel('count_calls', { from: '2026-11-23', to: '2026-11-29' }), 'Counting calls, Nov 23 to Nov 29');
+    assert.strictEqual(stepLabel('find_jobs', { query: 'Enna Holcomb' }), 'Finding the job "Enna Holcomb"');
+    assert.strictEqual(stepLabel('job_payments', { job_id: 'j1' }, new Map([['j1', 'Enna Holcomb (DAL - MIT)']])), 'Reading invoices and payments for Enna Holcomb (DAL - MIT)');
+    assert.strictEqual(stepLabel('job_payments', { job_id: '7299ff1a' }), 'Reading invoices and payments');
+    assert.strictEqual(stepLabel('query_data', { dataset: 'calls', group_by: ['hour'] }), 'Studying calls, grouped by hour');
+    assert.strictEqual(stepLabel('note_gap', { what_is_missing: 'x' }), null);
+    assert.strictEqual(stepLabel('something_new', {}), 'Looking that up');
+    for (const t of TOOLS) {
+      const label = stepLabel(t.name, { job_id: '7299ff1a-3132-47d6-8830-aaf4b6d66104', location_ids: ['7299ff1a-3132-47d6-8830-aaf4b6d66104'] });
+      if (t.name !== 'note_gap') assert.ok(label && label !== 'Looking that up', t.name + ' has its own wording');
+      assert.ok(!/7299ff1a/.test(String(label)), t.name + ' shows no id');
+    }
+  });
+
+  test('progress: several lookups at once name two and count the rest', () => {
+    const calls = [{ name: 'count_calls', args: {} }, { name: 'count_jobs', args: {} }, { name: 'cash_flow', args: {} }, { name: 'note_gap', args: {} }];
+    assert.strictEqual(stepsLine(calls), 'Counting calls · Counting jobs · 1 more');
+    assert.strictEqual(stepsLine([{ name: 'note_gap', args: {} }]), null);
+  });
+
+  test('progress: one trail per person, cleared when the answer is out', () => {
+    const p = makeProgress();
+    assert.strictEqual(p.get('u'), null);
+    p.start('u'); p.step('u', 'Reading your question'); p.step('u', 'Counting calls'); p.step('u', 'Counting calls'); p.step('u', 'Working out the answer');
+    assert.deepStrictEqual(p.get('u'), { current: 'Working out the answer', done: ['Reading your question', 'Counting calls'] });
+    assert.strictEqual(p.get('someone-else'), null);
+    p.end('u');
+    assert.strictEqual(p.get('u'), null);
+  });
+
+  test('progress: the answer loop reports its steps and names the job a lookup found', async () => {
+    const seen = [];
+    const model = scripted([
+      { text: '', toolCalls: [{ id: 'c1', name: 'count_jobs', args: { stage: 'in_progress' } }], usage },
+      { text: 'You have 3 jobs in progress.', toolCalls: [], usage },
+    ]);
+    const out = await answer({ model, system: 's', history: [{ role: 'user', text: 'How many jobs in progress?' }], ctx: ctxFor(actorOf('owner')), onStep: t => seen.push(t) });
+    assert.ok(out.text);
+    assert.deepStrictEqual(seen, ['Reading your question', 'Counting in progress jobs', 'Working out the answer']);
+  });
+}
