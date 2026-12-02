@@ -18,6 +18,10 @@ const JN_TOKEN = (process.env.JN_TOKEN || 'mg16mu4lyx064qcj').trim();
 const JN_BASE = 'https://app.jobnimbus.com/api1';
 const SUPABASE_URL = (process.env.SUPABASE_URL || 'https://aurbjoqmuzbisoirotdm.supabase.co').trim();
 const SUPABASE_SERVICE_KEY = (process.env.SUPABASE_SERVICE_KEY || '').trim();
+// Jobs ↔ DryOps lead sources: a job whose JobNimbus source is linked to a lead
+// source gets that lead source (webhook, reconcile, backfill). leadSourceSync.js.
+const leadSourceSync = require('./leadSourceSync')({ SUPABASE_URL, SUPABASE_SERVICE_KEY });
+const { solePartnerId } = require('./leadSourceModel');
 // Shared secret for the JobNimbus job webhook. Set in Railway env and include
 // as ?token=... in the webhook URL configured in JobNimbus.
 const JN_WEBHOOK_TOKEN = (process.env.JN_WEBHOOK_TOKEN || '').trim();
@@ -572,6 +576,14 @@ app.post('/webhooks/jobnimbus/jobs', async (req, res) => {
       console.error('[jn-webhook] upsert failed', up.status, t.slice(0, 300));
       return res.status(502).json({ ok: false, error: 'upsert failed' }); // JN may retry
     }
+    if (row.jn_source_id !== undefined) {
+      // The JobNimbus source → the DryOps lead source linked to it (fire-and-forget).
+      leadSourceSync.applyToJnJob(String(jnid), {
+        location_id: row.location_id || (existing && existing.location_id) || null,
+        jn_source_id: row.jn_source_id,
+        lead_source_company_id: existing ? existing.lead_source_company_id || null : null,
+      });
+    }
     const prevStatus = existing ? existing.status || null : null;
     if (row.status && row.status !== prevStatus && hooks.jobStatusChanged) {
       Promise.resolve()
@@ -588,7 +600,7 @@ app.post('/webhooks/jobnimbus/jobs', async (req, res) => {
 // Current stored row for a job (null if new) — used to enrich only when needed.
 async function getExistingJob(jnId) {
   try {
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/jobs?jn_id=eq.${encodeURIComponent(jnId)}&select=id,address,lat,contact_created,status`, {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/jobs?jn_id=eq.${encodeURIComponent(jnId)}&select=id,address,lat,contact_created,status,location_id,lead_source_company_id`, {
       headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_KEY}` },
     });
     const rows = await r.json();
@@ -3926,6 +3938,20 @@ async function deliverInvite({ name, phone, email }, locName, token) {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
+// After an owner links a lead source to a JobNimbus source (Lead Sources tab →
+// source → JobNimbus source): the jobs already on that JobNimbus source with no
+// lead source get this one (leadSourceSync.backfill). ?dryrun=1 only counts.
+app.post('/admin/lead-sources/companies/:id/backfill', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    if (!/^[0-9a-f-]{36}$/i.test(String(req.params.id))) return res.status(400).json({ error: 'bad id' });
+    const out = await leadSourceSync.backfill(req.params.id, { dryrun: /^(1|true)$/i.test(String(req.query.dryrun || '')) });
+    res.json(out);
+  } catch (err) {
+    console.error('[lead source backfill error]', err.message);
+    res.status(err.status || 502).json({ error: err.message });
+  }
+});
+
 app.post('/admin/lead-sources/invite', requireAuth, requireAdmin, async (req, res) => {
   const b = req.body || {};
   const { location_id, company_id, source_type, name } = b;
@@ -5572,41 +5598,6 @@ app.get('/referral/info', async (req, res) => {
   }
 });
 
-app.post('/referral/signup', async (req, res) => {
-  const b = req.body || {};
-  try {
-    const ls = await leadSourceByToken(String(b.token || '').trim());
-    if (!ls) return res.status(404).json({ error: 'This invite link is invalid or has expired.' });
-    if (ls.status === 'signed_up') return res.status(200).json({ ok: true, already_signed_up: true });
-
-    const name = String(b.name || '').trim();
-    if (!name) return res.status(400).json({ error: 'Name is required' });
-    const rawPhone = String(b.phone || '').trim();
-    const phone = rawPhone ? toE164(rawPhone) : null;
-    if (rawPhone && !phone) return res.status(400).json({ error: 'Invalid phone number' });
-    const email = String(b.email || '').trim().toLowerCase() || null;
-    if (email && !EMAIL_RE.test(email)) return res.status(400).json({ error: 'Invalid email address' });
-    if (!phone && !email) return res.status(400).json({ error: 'A phone number or email is required' });
-
-    const now = new Date().toISOString();
-    const pr = await fetch(`${SUPABASE_URL}/rest/v1/lead_sources?id=eq.${ls.id}`, {
-      method: 'PATCH',
-      headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
-        'Content-Type': 'application/json', Prefer: 'return=minimal' },
-      body: JSON.stringify({ name, phone, email, status: 'signed_up', signed_up_at: now, updated_at: now }),
-    });
-    if (!pr.ok) {
-      if (pr.status === 409) return res.status(409).json({ error: 'That phone or email is already registered with this company.' });
-      const body = await pr.json().catch(() => null);
-      return res.status(pr.status).json({ error: (body && (body.message || body.error)) || 'Signup failed' });
-    }
-    return res.status(200).json({ ok: true });
-  } catch (err) {
-    console.error('[referral signup error]', err.message);
-    res.status(502).json({ error: err.message });
-  }
-});
-
 // ── Lead source PORTAL ───────────────────────────────────────────────────────
 // Partners get Supabase auth accounts with profiles.role='lead_source' — a
 // role in NO RLS allow-list (plus a blanket restrictive deny policy), so they
@@ -5864,10 +5855,23 @@ app.get('/portal/me', requireAuth, requireLeadSource, async (req, res) => {
 
 app.get('/portal/leads', requireAuth, requireLeadSource, async (req, res) => {
   try {
-    const [jobs, payouts] = await Promise.all([
-      sbGet(`jobs?lead_source_id=eq.${req.leadSource.id}&select=id,client_name,created_at,date_start,stage&order=created_at.desc&limit=200`),
-      sbGet(`lead_source_payouts?lead_source_id=eq.${req.leadSource.id}&select=job_id,amount,status,paid_at`),
+    const ls = req.leadSource;
+    const [picked, payouts, partners] = await Promise.all([
+      sbGet(`jobs?lead_source_id=eq.${ls.id}&select=id,client_name,created_at,date_start,stage&order=created_at.desc&limit=200`),
+      sbGet(`lead_source_payouts?lead_source_id=eq.${ls.id}&select=job_id,amount,status,paid_at`),
+      ls.company_id ? sbGet(`lead_sources?company_id=eq.${ls.company_id}&select=id,company_id`) : Promise.resolve([]),
     ]);
+    // The source's only partner also gets the source's jobs nobody pinned to a
+    // partner (leadSourceModel.solePartnerId), at the partner's own location.
+    let jobs = picked || [];
+    if (ls.company_id && ls.location_id && solePartnerId(partners, ls.company_id) === ls.id) {
+      const onSource = await sbGet(
+        `jobs?lead_source_company_id=eq.${ls.company_id}&lead_source_id=is.null&location_id=eq.${encodeURIComponent(ls.location_id)}` +
+        `&select=id,client_name,created_at,date_start,stage&order=created_at.desc&limit=200`);
+      const seen = new Set(jobs.map(j => j.id));
+      jobs = jobs.concat((onSource || []).filter(j => !seen.has(j.id)))
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, 200);
+    }
     const payoutByJob = new Map();
     for (const p of payouts || []) if (p.job_id) payoutByJob.set(p.job_id, p);
     res.json({
@@ -7497,6 +7501,7 @@ require('./mentions')(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAdmin, s
 const jobSync = require('./jobSync')(app, {
   SUPABASE_URL, SUPABASE_SERVICE_KEY, jnGetJobFull, jnFetchUpdatedSince, jnJobFields,
   sbSelect, requireAuth, requireAdmin, loadActor: intake.loadActor, salesRepProfileCol: salesRep.profileCol,
+  leadSourceSync,
 });
 
 // Job record type: the job page's "Job type" row (GET/POST /jobs/:id/record-type;
