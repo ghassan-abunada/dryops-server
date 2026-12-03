@@ -134,8 +134,29 @@ module.exports = function mountDory(app, deps) {
   }
 
   async function loadActor(req) {
-    const rows = await sbGet(`profiles?id=eq.${enc(req.userId)}&select=id,role,full_name,location_id,location_ids,jn_user_id,is_demo,app_roles(permissions)`);
-    return buildActor(rows && rows[0]);
+    const sel = 'id,role,full_name,location_id,location_ids,jn_user_id,is_demo,app_roles(permissions)';
+    const rows = await sbGet(`profiles?id=eq.${enc(req.userId)}&select=${sel}`);
+    const me = rows && rows[0];
+    if (!me || !me.is_demo) return buildActor(me);
+    // Presentation logins (owner 2026-12-03): a demo login listed in
+    // dory_settings.demo_profile_ids may use Dory; every other demo login
+    // (the App Review account) still may not. When the presenting demo ADMIN
+    // is "viewing as" another listed login, Dory answers AS that login, so
+    // the Owner view is held to the owner's locations like everything else on
+    // screen. Nobody else can ask as someone else: the header is ignored
+    // unless both sides are listed demo logins and the caller is the admin.
+    let allowed = new Set();
+    try {
+      const s = await sbGet('dory_settings?select=demo_profile_ids&limit=1');
+      allowed = new Set(((s && s[0] && s[0].demo_profile_ids) || []).map(String));
+    } catch (_) { /* column not there yet: demo logins stay off */ }
+    if (!allowed.has(String(me.id))) return null;
+    const as = String(req.headers['x-dory-view-as'] || '');
+    if (as && as !== String(me.id) && me.role === 'admin' && isUuid(as) && allowed.has(as)) {
+      const t = await sbGet(`profiles?id=eq.${enc(as)}&is_demo=is.true&select=${sel}`);
+      if (t && t[0]) return buildActor(t[0], { demoAllowed: true });
+    }
+    return buildActor(me, { demoAllowed: true });
   }
   async function loadSettings() {
     const rows = await sbGet('dory_settings?select=*&limit=1');
