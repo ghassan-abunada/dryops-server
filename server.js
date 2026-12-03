@@ -5728,8 +5728,11 @@ app.post('/portal/signup', async (req, res) => {
     const account = String(bank.account || '').replace(/\D/g, '');
     const acctType = bank.account_type === 'savings' ? 'savings' : 'checking';
     const bankName = String(bank.bank_name || '').trim() || null;
-    if (!isValidRouting(routing)) return res.status(400).json({ error: 'Bank: routing number is not a valid 9-digit ABA number' });
-    if (account.length < 4 || account.length > 17) return res.status(400).json({ error: 'Bank: account number must be 4–17 digits' });
+    // Bank details are optional (owner 2026-12-02): the signup no longer asks for
+    // them while partners are paid through Airbase. Sent ones are still checked.
+    const hasBank = !!(routing || account);
+    if (hasBank && !isValidRouting(routing)) return res.status(400).json({ error: 'Bank: routing number is not a valid 9-digit ABA number' });
+    if (hasBank && (account.length < 4 || account.length > 17)) return res.status(400).json({ error: 'Bank: account number must be 4–17 digits' });
 
     // Password
     const password = String(b.password || '');
@@ -5769,11 +5772,13 @@ app.post('/portal/signup', async (req, res) => {
     const sec = await sbAdmin('POST', '/rest/v1/lead_source_secure?on_conflict=lead_source_id', {
       lead_source_id: ls.id,
       tin_enc: encField(tin, `${ls.id}:tin`),
-      bank_routing_enc: encField(routing, `${ls.id}:bank_routing`),
-      bank_account_enc: encField(account, `${ls.id}:bank_account`),
-      bank_account_last4: account.slice(-4),
-      bank_account_type: acctType,
-      bank_name: bankName,
+      ...(hasBank ? {
+        bank_routing_enc: encField(routing, `${ls.id}:bank_routing`),
+        bank_account_enc: encField(account, `${ls.id}:bank_account`),
+        bank_account_last4: account.slice(-4),
+        bank_account_type: acctType,
+        bank_name: bankName,
+      } : {}),
       updated_at: new Date().toISOString(),
     }, 'resolution=merge-duplicates,return=minimal');
     if (!sec.ok) {
