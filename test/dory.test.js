@@ -49,6 +49,8 @@ test('referral partners, unknown roles and demo logins get no actor', () => {
   assert.strictEqual(buildActor(profile('lead_source')), null);
   assert.strictEqual(buildActor(profile('nonsense')), null);
   assert.strictEqual(buildActor(profile('owner', { is_demo: true })), null);
+  // A presentation login the settings list is let through by loadActor.
+  assert.strictEqual(buildActor(profile('owner', { is_demo: true }), { demoAllowed: true }).role, 'owner');
   assert.strictEqual(buildActor(null), null);
 });
 
