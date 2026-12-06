@@ -11,6 +11,9 @@ const { toolsFor, runTool, isDeepTool } = require('./tools');
 const { stepsLine } = require('./progress');
 
 const MAX_ROUNDS = 8;
+const DEEP_EXTRA_ROUNDS = 4; // a deep analysis may need more lookups before it can answer
+const LAST_ROUND_NOTE = '\n\nYou have used all your lookups for this question. Answer now from what you already have: give the figures you found, and say plainly what you could not check.';
+const EMPTY_REPLY_NOTE = '\n\nYour last reply was empty. Write the answer for the person now, in plain words, from the lookups above. If something could not be read, say so.';
 const MAX_PARALLEL_CALLS = 6;
 const FALLBACK = "I couldn't finish that one. Try asking it a little more narrowly.";
 
@@ -50,15 +53,26 @@ async function answer({ model, strongModel, deepGate, system, systemPrefixChars 
   const gap = () => (ctx.gaps.length ? ctx.gaps.join(' | ').slice(0, 500) : null);
   const done = (text) => ({ text, sources: dedupeSources(sources), usage, usageBy, steps, toolCalls, denied, failed, gap: gap(), deep });
 
-  for (let round = 0; round < maxRounds; round++) {
+  const rounds = () => maxRounds + (deep ? DEEP_EXTRA_ROUNDS : 0);
+  for (let round = 0; round < rounds(); round++) {
     // On the last round the tools are withheld so the model must answer.
-    const last = round === maxRounds - 1;
+    const last = round === rounds() - 1;
     say(round === 0 ? 'Reading your question' : 'Working out the answer');
-    const r = await active.chat({ system, systemPrefixChars, messages, tools: last ? [] : tools, maxTokens: deep ? Math.max(maxTokens, 2500) : maxTokens });
+    const ask = (m, extra) => m.chat({ system: system + (last ? LAST_ROUND_NOTE : '') + (extra || ''), systemPrefixChars, messages, tools: last ? [] : tools, maxTokens: deep ? Math.max(maxTokens, 2500) : maxTokens });
+    let r = await ask(active);
     addUsage(usage, r.usage); addUsage(usageBy[tier], r.usage);
+    // An empty reply (no words, no lookups) is asked for once more, on the stronger model when there is one.
+    if (!(r.toolCalls || []).length && !(r.text || '').trim()) {
+      console.error(`[dory] empty reply from ${active.name || 'model'} (stop: ${r.stop || 'unknown'}), round ${round + 1}; asking again`);
+      if (strongModel && active !== strongModel) { active = strongModel; tier = 'strong'; }
+      r = await ask(active, EMPTY_REPLY_NOTE);
+      addUsage(usage, r.usage); addUsage(usageBy[tier], r.usage);
+    }
     const calls = last ? [] : (r.toolCalls || []).slice(0, MAX_PARALLEL_CALLS);
     if (!calls.length) {
-      const text = (r.text || '').trim() || FALLBACK;
+      const said = (r.text || '').trim();
+      if (!said) failed += 1; // shows under Needs a look
+      const text = said || FALLBACK;
       steps.push({ role: 'assistant', text });
       return done(text);
     }

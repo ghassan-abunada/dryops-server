@@ -83,18 +83,26 @@ function filterSql(cols, f) {
   if (!OPS.includes(f.op)) fail(`Unknown filter op "${f.op}". Use one of: ${OPS.join(', ')}.`);
   const e = colExpr(col), t = col[1];
   const lit = (v) => literal(t, v, col[0]);
+  // A plain day against a moment means the whole day: "to Nov 29" keeps all of Nov 29.
+  const wholeDay = (v) => t === 'ts' && /^\d{4}-\d{2}-\d{2}$/.test(String(v ?? '').trim());
+  const nextDay = (v) => `(${lit(v)}::date + 1)`;
   switch (f.op) {
     case 'is_null': return `${e} is null`;
     case 'not_null': return `${e} is not null`;
-    case 'eq': return t === 'text' ? `lower(${e}::text) = lower(${lit(f.value)})` : `${e} = ${lit(f.value)}`;
-    case 'ne': return t === 'text' ? `lower(${e}::text) is distinct from lower(${lit(f.value)})` : `${e} is distinct from ${lit(f.value)}`;
-    case 'gt': return `${e} > ${lit(f.value)}`;
+    case 'eq':
+      if (wholeDay(f.value)) return `${e} >= ${lit(f.value)} and ${e} < ${nextDay(f.value)}`;
+      return t === 'text' ? `lower(${e}::text) = lower(${lit(f.value)})` : `${e} = ${lit(f.value)}`;
+    case 'ne':
+      if (wholeDay(f.value)) return `(${e} < ${lit(f.value)} or ${e} >= ${nextDay(f.value)} or ${e} is null)`;
+      return t === 'text' ? `lower(${e}::text) is distinct from lower(${lit(f.value)})` : `${e} is distinct from ${lit(f.value)}`;
+    case 'gt': return wholeDay(f.value) ? `${e} >= ${nextDay(f.value)}` : `${e} > ${lit(f.value)}`;
     case 'gte': return `${e} >= ${lit(f.value)}`;
     case 'lt': return `${e} < ${lit(f.value)}`;
-    case 'lte': return `${e} <= ${lit(f.value)}`;
+    case 'lte': return wholeDay(f.value) ? `${e} < ${nextDay(f.value)}` : `${e} <= ${lit(f.value)}`;
     case 'between': {
       if (!Array.isArray(f.value) || f.value.length !== 2) fail(`between on ${col[0]} needs two values.`);
-      return `${e} >= ${lit(f.value[0])} and ${e} <= ${lit(f.value[1])}`;
+      const upper = wholeDay(f.value[1]) ? `${e} < ${nextDay(f.value[1])}` : `${e} <= ${lit(f.value[1])}`;
+      return `${e} >= ${lit(f.value[0])} and ${upper}`;
     }
     case 'in': case 'not_in': {
       if (!Array.isArray(f.value) || !f.value.length || f.value.length > 50) fail(`${f.op} on ${col[0]} needs a list of 1 to 50 values.`);
@@ -121,15 +129,20 @@ function whereSql(cols, filters, label = 'filters') {
 }
 
 // spec → { sql, columns: output column names, grouped }
-function buildQuery(actor, spec) {
+// `opts.trusted`: the calling tool already checked its own permission key (the
+// location scope below still applies).
+function buildQuery(actor, spec, opts = {}) {
   if (!spec || typeof spec !== 'object') fail('Describe the query: dataset, then select or group_by + measures.');
   const ds = BY_NAME.get(spec.dataset) || fail(`Unknown dataset "${spec.dataset}". Call describe_data for the list.`);
-  if (!can(actor, ds.perm)) fail('NO_ACCESS');
+  if (!opts.trusted && !can(actor, ds.perm)) fail('NO_ACCESS');
   const cols = new Map(visibleColumns(actor, ds).map(c => [c[0], c]));
   const need = (name) => cols.get(name) || fail(`Unknown column "${name}" in ${ds.name}.`);
 
   // The asker's locations, on every query. Rows with no location only show to company-wide roles.
-  const scope = scopeFor(actor);
+  // location_ids (from find_locations) narrows it; ids outside the asker's own are dropped.
+  const wanted = Array.isArray(spec.location_ids) ? spec.location_ids.map(String).filter(Boolean).slice(0, 200) : [];
+  for (const id of wanted) if (!/^[0-9a-zA-Z-]{1,64}$/.test(id)) fail('location_ids must be ids from find_locations.');
+  const scope = scopeFor(actor, wanted);
   const where = [];
   if (!scope.all) where.push(scope.ids.length ? `${ident(ds.scope)} in (${scope.ids.map(quote).join(', ')})` : 'false');
   where.push(...whereSql(cols, spec.filters));
@@ -170,7 +183,7 @@ function buildQuery(actor, spec) {
   });
   const ms = measures.map((m) => {
     if (!m || !FNS.includes(m.fn)) fail(`Each measure needs fn: one of ${FNS.join(', ')}.`);
-    let expr;
+    let expr, finish = (x) => x;
     if (m.fn === 'count' && !m.column) expr = 'count(*)';
     else {
       const c = need(m.column || fail(`Measure ${m.fn} needs a column.`));
@@ -181,11 +194,12 @@ function buildQuery(actor, spec) {
       else {
         if (c[1] !== 'num') fail(`${m.fn} needs a number column; ${c[0]} is ${c[1]}. To count rows where it is true, use {"fn":"count","where":[…]}.`);
         expr = m.fn === 'median' ? `percentile_cont(0.5) within group (order by ${e})` : `${m.fn}(${e})`;
-        expr = `round((${expr})::numeric, 2)`;
+        finish = (x) => `round((${x})::numeric, 2)`;
       }
     }
     const filt = whereSql(cols, m.where, 'measure filters');
     if (filt.length) expr = `${expr} filter (where ${filt.map(w => `(${w})`).join(' and ')})`;
+    expr = finish(expr);
     // Unnamed outputs: count, sum_invoice_total… with _2, _3 when the name is taken.
     let auto = m.column ? `${m.fn}_${m.column}` : 'count';
     for (let n = 2; m.as == null && used.has(auto); n++) auto = `${m.column ? `${m.fn}_${m.column}` : 'count'}_${n}`;

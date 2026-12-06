@@ -49,6 +49,8 @@ function stepLabel(name, args, names) {
     case 'list_visits': return `Reading the schedule${range(a.from, a.to)}`;
     case 'count_photos': return `Counting photos${range(a.from, a.to)}`;
     case 'conversion_by_month': return `Working out conversion${a.months ? `, last ${a.months} months` : ''}${places(a)}`;
+    case 'conversion': return `Working out conversion${range(a.from, a.to, day)}${places(a)}`;
+    case 'profit_and_loss': return `Reading the profit and loss${range(a.from_month, a.to_month, month)}${places(a)}`;
     case 'cash_flow': return `Adding up cash in and out${range(a.from_month, a.to_month, month)}${places(a)}`;
     case 'card_spend': return `Reading card charges${a.cardholder ? ` for ${String(a.cardholder).slice(0, 30)}` : ''}${month(a.month) ? `, ${month(a.month)}` : ''}`;
     case 'count_calls': return `Counting calls${range(a.from, a.to)}${places(a)}`;

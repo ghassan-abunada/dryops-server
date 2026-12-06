@@ -275,7 +275,7 @@ const TOOLS = [
   {
     name: 'conversion_by_month',
     perm: ['view_stats', 'view_executive'],
-    description: 'Leads, landed jobs and the conversion rate per location per month, for the last N months including this one. Also returns invoiced, collected and calls per month.',
+    description: 'Leads, landed jobs and the conversion rate per location per month, for the last N months including this one (month-by-month trend). Also returns invoiced, collected and calls per month in total. For a week, a quarter, a custom range, or to rank locations against each other, use conversion.',
     parameters: { type: 'object', properties: { months: { type: 'integer', minimum: 1, maximum: 24, description: 'How many months back, counting the current month.' }, location_ids: LOCATION_IDS }, required: ['months'], additionalProperties: false },
     async run(ctx, { months, location_ids }) {
       const n = Math.min(24, Math.max(1, Math.floor(num(months)) || 3));
@@ -298,10 +298,92 @@ const TOOLS = [
         byMonth.set(r.month, t);
       }
       const per_month = [...byMonth.values()].sort((a, b) => a.month.localeCompare(b.month)).map(t => ({ ...t, invoiced: money(t.invoiced), collected: money(t.collected), conversion_pct: rate(t.landed, t.leads) }));
-      const top = out.slice().sort((a, b) => b.month.localeCompare(a.month) || b.landed - a.landed).slice(0, 36);
+      const top = out.slice().sort((a, b) => b.month.localeCompare(a.month) || b.landed - a.landed).slice(0, 45)
+        .map(r => ({ month: r.month, location: r.location, leads: r.leads, landed: r.landed, conversion_pct: r.conversion_pct }));
       return {
         data: { combined: { leads, landed, conversion_pct: rate(landed, leads) }, per_month, rows: top, rows_not_shown: out.length - top.length, current_month_is_partial: true },
         sources: [{ kind: 'definition', label: 'Conversion = landed ÷ leads. Leads: active jobs created that month. Landed: jobs now in In Production, Account Receivable or Completed. Collected = payments minus credit memos.' }],
+      };
+    },
+  },
+  {
+    name: 'conversion',
+    perm: ['view_stats', 'view_executive'],
+    description: 'Leads, landed jobs and the conversion rate for ANY date range (last week, a quarter, custom dates), in total and ranked per location. Use it for conversion over a week or custom range, to compare locations, or for where one location ranks among the others. Counts every job type unless job_type is given.',
+    parameters: { type: 'object', properties: { from: { type: 'string', description: 'First day, YYYY-MM-DD' }, to: { type: 'string', description: 'Last day, YYYY-MM-DD (included)' }, location_ids: LOCATION_IDS, job_type: { type: 'string', description: 'Only this job type, e.g. Mitigation. Omit for all.' } }, required: ['from', 'to'], additionalProperties: false },
+    async run(ctx, { from, to, location_ids, job_type }) {
+      if (!isDay(from) || !isDay(to) || to < from) throw bad('from and to must be YYYY-MM-DD with to on or after from.');
+      const filters = [{ column: 'created_at', op: 'between', value: [from, to] }];
+      if (job_type) filters.push({ column: 'job_type', op: 'eq', value: String(job_type).slice(0, 60) });
+      const q = buildQuery(ctx.actor, {
+        dataset: 'jobs', location_ids, filters, group_by: ['location_name'], limit: 500,
+        measures: [{ fn: 'count', as: 'leads', where: [{ column: 'is_active', op: 'eq', value: true }] }, { fn: 'count', as: 'landed', where: [{ column: 'landed', op: 'eq', value: true }] }],
+      }, { trusted: true });
+      const rows = (await ctx.svc.rpc('dory_exec', { p_sql: q.sql })) || [];
+      const rate = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : null);
+      const per = rows.map(r => ({ location: r.location_name || 'No location', leads: num(r.leads), landed: num(r.landed), conversion_pct: rate(num(r.landed), num(r.leads)) }))
+        .filter(r => r.leads || r.landed)
+        .sort((a, b) => (b.conversion_pct ?? -1) - (a.conversion_pct ?? -1) || b.landed - a.landed);
+      per.forEach((r, i) => { r.rank = i + 1; });
+      const leads = per.reduce((s, r) => s + r.leads, 0), landed = per.reduce((s, r) => s + r.landed, 0);
+      return {
+        data: { from, to, ...(job_type ? { job_type } : {}), combined: { leads, landed, conversion_pct: rate(landed, leads) }, locations_ranked: per.slice(0, 60), locations_total: per.length, small_counts_note: 'A location with only a few leads can top the ranking by chance; say the counts beside the rate.' },
+        sources: [{ kind: 'definition', label: 'Conversion = landed ÷ leads. Leads: active jobs created in the period. Landed: those now in In Production, Account Receivable or Completed.' }],
+      };
+    },
+  },
+  {
+    name: 'profit_and_loss',
+    perm: 'view_financials',
+    description: 'Profit and loss from NetSuite for a month or a range of months: income, cost of goods, expenses by account, gross profit, operating profit and EBITDA, combined for the chosen locations and per set of books. Use it for profit, margin, EBITDA, or where the money went by account.',
+    parameters: { type: 'object', properties: { from_month: { type: 'string', description: 'YYYY-MM' }, to_month: { type: 'string', description: 'YYYY-MM' }, location_ids: LOCATION_IDS }, required: ['from_month', 'to_month'], additionalProperties: false },
+    async run(ctx, { from_month, to_month, location_ids }) {
+      if (!isMonth(from_month) || !isMonth(to_month) || to_month < from_month) throw bad('Months must be YYYY-MM with to_month on or after from_month.');
+      const months = [];
+      for (let m = from_month; m <= to_month && months.length <= 12; m = addMonths(m, 1)) months.push(m);
+      if (months.length > 12) throw bad('At most 12 months at a time.');
+      const { subs, scope } = await subsidiariesFor(ctx, to_month, location_ids);
+      if (!subs.length) return { data: { books: [], note: 'No NetSuite books are mapped to these locations for this person.' } };
+      if (subs.length * months.length > 48) throw bad('That is too many books and months at once. Ask for fewer locations or a shorter period.');
+      const ADD_BACK = /deprec|amortiz|interest expense|^interest|income tax|franchise tax/i;
+      const blank = () => ({ income: 0, other_income: 0, cost_of_goods: 0, expenses: 0, add_backs: 0, accounts: new Map() });
+      const all = blank(), each = [];
+      for (const s of subs) {
+        const mine = blank();
+        for (const m of months) {
+          const rows = await ctx.db.rpc('financial_accounts', { p_subsidiary_id: s.subsidiary_id, p_month: monthStart(m) });
+          for (const r of rows || []) {
+            const amt = num(r.amount), type = String(r.account_type || '');
+            const key = type === 'Income' ? 'income' : type === 'OthIncome' ? 'other_income' : type === 'COGS' ? 'cost_of_goods' : 'expenses';
+            const addBack = key === 'expenses' && ADD_BACK.test(String(r.account_name || ''));
+            for (const t of [all, mine]) {
+              t[key] += amt;
+              if (addBack) t.add_backs += amt;
+              const k = `${key}|${r.account_name}`;
+              t.accounts.set(k, (t.accounts.get(k) || 0) + amt);
+            }
+          }
+        }
+        each.push({ books: s.subsidiary_name, t: mine });
+      }
+      const shape = (t) => {
+        const gross = t.income - t.cost_of_goods, operating = gross - t.expenses;
+        return {
+          income: money(t.income), cost_of_goods: money(t.cost_of_goods), gross_profit: money(gross), gross_margin_pct: t.income ? Math.round((gross / t.income) * 1000) / 10 : null,
+          expenses: money(t.expenses), operating_profit: money(operating), other_income: money(t.other_income), net_profit: money(operating + t.other_income),
+          depreciation_interest_tax_added_back: money(t.add_backs), ebitda: money(operating + t.other_income + t.add_backs),
+        };
+      };
+      const top = (t, key, n) => [...t.accounts.entries()].filter(([k]) => k.startsWith(key + '|')).sort((a, b) => b[1] - a[1]).slice(0, n).map(([k, v]) => ({ account: k.split('|')[1], amount: money(v) }));
+      return {
+        data: {
+          from_month, to_month, books: subs.map(s => s.subsidiary_name), combined: shape(all),
+          largest_expenses: top(all, 'expenses', 12), cost_of_goods_accounts: top(all, 'cost_of_goods', 8),
+          per_books: subs.length > 1 && subs.length <= 8 ? each.map(e => ({ books: e.books, ...shape(e.t) })) : [],
+          ebitda_note: all.add_backs ? 'EBITDA adds back the depreciation, amortization, interest and income tax accounts found.' : 'These books show no depreciation, amortization, interest or income tax accounts for the period, so EBITDA equals net profit here. Say that when you give EBITDA.',
+          locations_not_visible: scope.dropped.length,
+        },
+        sources: [{ kind: 'definition', label: 'From NetSuite\'s profit and loss by account. Operating profit = income − cost of goods − expenses. EBITDA = that plus other income, adding back depreciation, amortization, interest and income tax where those accounts exist.' }],
       };
     },
   },
@@ -602,7 +684,7 @@ const TOOLS = [
       if (!want.length) return { data: { datasets: all.map(d => ({ dataset: d.dataset, about: d.about })), next: 'Call describe_data again with the datasets you need to see their columns.' } };
       const picked = all.filter(d => want.includes(d.dataset));
       const unknown = want.filter(n => !all.some(d => d.dataset === n));
-      return { data: { datasets: picked, ...(unknown.length ? { not_available: unknown } : {}), how: 'Every dataset is already limited to this person\'s locations. Moments (ts) are Mountain time. Money is in dollars.' } };
+      return { data: { datasets: picked, ...(unknown.length ? { not_available: unknown } : {}), how: 'Every dataset is already limited to this person\'s locations. For one named location pass location_ids from find_locations to query_data; never filter location_name by a city, several locations share one. Moments (ts) are Mountain time; a plain day in a filter means the whole day. Money is in dollars. In payments, count payments with is_credit_memo = false.' } };
     },
     maxChars: 24000,
   },
@@ -610,11 +692,12 @@ const TOOLS = [
     name: 'query_data',
     perm: null,
     deep: true,
-    description: 'Deep analysis, step 2. Runs one query over a dataset from describe_data and returns the rows. Prefer grouping with measures over listing rows: group_by up to 3 columns (a date can take a bucket: day, week, month, quarter, year, weekday, hour) and add measures (count, count_distinct, sum, avg, min, max, median; a measure may carry its own "where" filters, which is how you get two counts for a rate). Without group_by and measures it lists rows (select + order_by + limit, at most 200). Filters use: eq, ne, gt, gte, lt, lte, between [a,b], in [..], not_in, contains, not_contains, is_null, not_null. Dates are YYYY-MM-DD. Run several queries when you need to combine datasets, and do the arithmetic yourself.',
+    description: 'Deep analysis, step 2. Runs one query over a dataset from describe_data and returns the rows. Prefer grouping with measures over listing rows: group_by up to 3 columns (a date can take a bucket: day, week, month, quarter, year, weekday, hour) and add measures (count, count_distinct, sum, avg, min, max, median; a measure may carry its own "where" filters, which is how you get two counts for a rate). Without group_by and measures it lists rows (select + order_by + limit, at most 200). Filters use: eq, ne, gt, gte, lt, lte, between [a,b], in [..], not_in, contains, not_contains, is_null, not_null. Dates are YYYY-MM-DD (a day covers the whole day). For a named location pass location_ids from find_locations. Run several queries when you need to combine datasets, and do the arithmetic yourself.',
     parameters: {
       type: 'object',
       properties: {
         dataset: { type: 'string' },
+        location_ids: LOCATION_IDS,
         select: { type: 'array', items: { type: 'string' }, description: 'Columns to list (detail rows only).' },
         group_by: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'object', properties: { column: { type: 'string' }, bucket: { type: 'string', enum: ['day', 'week', 'month', 'quarter', 'year', 'weekday', 'hour'] } }, required: ['column'] }] } },
         measures: { type: 'array', items: { type: 'object', properties: { fn: { type: 'string', enum: ['count', 'count_distinct', 'sum', 'avg', 'min', 'max', 'median'] }, column: { type: 'string' }, as: { type: 'string', description: 'Name for this output: lowercase letters, digits, _' }, where: { type: 'array', items: { type: 'object' }, description: 'Filters that apply to this measure only.' } }, required: ['fn'] } },
@@ -637,8 +720,13 @@ const TOOLS = [
       const rows = (await ctx.svc.rpc('dory_exec', { p_sql: q.sql })) || [];
       const truncated = rows.length > q.limit;
       const shown = truncated ? rows.slice(0, q.limit) : rows;
+      // A bare count over payments also counts credit memos, which are not payments.
+      const touchesMemo = (list) => (Array.isArray(list) ? list : []).some(f => f && f.column === 'is_credit_memo');
+      const memoNote = spec.dataset === 'payments' && !touchesMemo(spec.filters)
+        && (Array.isArray(spec.measures) ? spec.measures : []).some(m => m && m.fn === 'count' && !touchesMemo(m.where))
+        ? { count_note: 'This count includes credit memos. Do not call it a number of payments: count again with is_credit_memo = false, or say "records".' } : {};
       return {
-        data: { dataset: spec.dataset, rows: shown, row_count: shown.length, ...(truncated ? { truncated: true, note: `Only the first ${q.limit} rows are shown. Group or filter further; never present a cut list as complete.` } : {}) },
+        data: { dataset: spec.dataset, ...memoNote, rows: shown, row_count: shown.length, ...(truncated ? { truncated: true, note: `Only the first ${q.limit} rows are shown. Group or filter further; never present a cut list as complete.` } : {}) },
         sources: [{ kind: 'definition', label: `Analysed from DryOps data (${String(spec.dataset).replace(/_/g, ' ')}), limited to the locations this person can see.` }],
       };
     },

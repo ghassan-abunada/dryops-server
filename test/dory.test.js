@@ -87,6 +87,8 @@ const EXPECT = {
   count_photos: ['admin', 'owner', 'expansion_manager', 'technician', 'technician_2'],
   conversion_by_month: ['admin', 'owner', 'executive', 'expansion_manager'],
   cash_flow: ['admin', 'owner', 'executive', 'expansion_manager'],
+  conversion: ['admin', 'owner', 'executive', 'expansion_manager'],
+  profit_and_loss: ['admin', 'owner', 'executive', 'expansion_manager'],
   card_spend: ['admin', 'owner', 'executive', 'expansion_manager'],
   count_calls: ['admin', 'executive', 'expansion_manager'],
   google_paid_leads: ['admin', 'owner', 'executive', 'expansion_manager'],
@@ -685,3 +687,138 @@ test('Denver day and month boundaries, winter and summer', () => {
     assert.deepStrictEqual(seen, ['Reading your question', 'Counting in progress jobs', 'Working out the answer']);
   });
 }
+
+// ── Gaps found in the conversation review (2026-12-06) ───────────────────────
+test('query: a measure\'s own filter sits on the aggregate, inside the rounding', () => {
+  const q = buildQuery(actorOf('admin'), { dataset: 'payments', measures: [
+    { fn: 'sum', column: 'amount', as: 'credit_memos', where: [{ column: 'is_credit_memo', op: 'eq', value: true }] },
+    { fn: 'median', column: 'amount', as: 'mid', where: [{ column: 'is_credit_memo', op: 'eq', value: false }] },
+    { fn: 'avg', column: 'amount', as: 'plain' },
+  ] });
+  assert.ok(q.sql.includes('round((sum("amount") filter (where ("is_credit_memo" = true)))::numeric, 2) as "credit_memos"'), q.sql);
+  assert.ok(q.sql.includes('round((percentile_cont(0.5) within group (order by "amount") filter (where ("is_credit_memo" = false)))::numeric, 2) as "mid"'), q.sql);
+  assert.ok(q.sql.includes('round((avg("amount"))::numeric, 2) as "plain"'), q.sql);
+  assert.ok(!/numeric, 2\) filter/.test(q.sql), 'no filter after the rounding');
+});
+
+test('query: a plain day against a moment covers the whole day', () => {
+  const sql = (f) => buildQuery(actorOf('admin'), { dataset: 'payments', filters: [f], measures: [{ fn: 'count' }] }).sql;
+  const e = `("paid_at" at time zone 'America/Denver')`;
+  assert.ok(sql({ column: 'paid_at', op: 'between', value: ['2026-11-23', '2026-11-29'] }).includes(`${e} >= '2026-11-23' and ${e} < ('2026-11-29'::date + 1)`));
+  assert.ok(sql({ column: 'paid_at', op: 'lte', value: '2026-11-29' }).includes(`${e} < ('2026-11-29'::date + 1)`));
+  assert.ok(sql({ column: 'paid_at', op: 'gt', value: '2026-11-29' }).includes(`${e} >= ('2026-11-29'::date + 1)`));
+  assert.ok(sql({ column: 'paid_at', op: 'eq', value: '2026-11-29' }).includes(`${e} >= '2026-11-29' and ${e} < ('2026-11-29'::date + 1)`));
+  // A time of day is taken as written, and a date column is untouched.
+  assert.ok(sql({ column: 'paid_at', op: 'lte', value: '2026-11-29 17:00' }).includes(`${e} <= '2026-11-29 17:00'`));
+  const d = buildQuery(actorOf('admin'), { dataset: 'jobs', filters: [{ column: 'date_loss', op: 'between', value: ['2026-11-01', '2026-11-30'] }], measures: [{ fn: 'count' }] }).sql;
+  assert.ok(d.includes(`"date_loss" >= '2026-11-01' and "date_loss" <= '2026-11-30'`));
+});
+
+test('query: location_ids narrows to the named location and never widens an owner', () => {
+  const admin = buildQuery(actorOf('admin'), { dataset: 'payments', location_ids: ['loc-a1'], measures: [{ fn: 'count' }] }).sql;
+  assert.ok(admin.includes(`"location_id" in ('loc-a1')`), admin);
+  const owner = actorOf('owner');
+  const mine = owner.locs[0];
+  const o = buildQuery(owner, { dataset: 'payments', location_ids: [mine, 'someone-elses'], measures: [{ fn: 'count' }] }).sql;
+  assert.ok(o.includes(`"location_id" in ('${mine}')`) && !o.includes('someone-elses'), o);
+  assert.ok(buildQuery(owner, { dataset: 'payments', location_ids: ['someone-elses'], measures: [{ fn: 'count' }] }).sql.includes('where (false)'));
+  assert.throws(() => buildQuery(actorOf('admin'), { dataset: 'payments', location_ids: ["x') or true --"], measures: [{ fn: 'count' }] }), /location_ids/);
+});
+
+test('query_data: a bare count over payments warns that credit memos are in it', async () => {
+  const svc = { rpc: async () => [{ n: 7, collected: 28078.44 }] };
+  const ctx = { ...ctxFor(actorOf('admin')), svc };
+  const bare = JSON.parse((await runTool(ctx, 'query_data', { dataset: 'payments', measures: [{ fn: 'sum', column: 'collected_amount', as: 'collected' }, { fn: 'count', as: 'n' }] })).result);
+  assert.match(bare.count_note, /credit memos/);
+  const right = JSON.parse((await runTool(ctx, 'query_data', { dataset: 'payments', measures: [{ fn: 'count', as: 'n', where: [{ column: 'is_credit_memo', op: 'eq', value: false }] }] })).result);
+  assert.strictEqual(right.count_note, undefined);
+  const jobs = JSON.parse((await runTool(ctx, 'query_data', { dataset: 'jobs', measures: [{ fn: 'count' }] })).result);
+  assert.strictEqual(jobs.count_note, undefined);
+});
+
+test('conversion: any date range, the company definition, locations ranked', async () => {
+  const seen = [];
+  const svc = { rpc: async (name, args) => { seen.push(args.p_sql); return [
+    { location_name: 'A1 Restoration of Dallas', leads: 7, landed: 5 },
+    { location_name: 'Patriot Restoration of Boston', leads: 9, landed: 4 },
+    { location_name: 'Empty', leads: 0, landed: 0 },
+  ]; } };
+  const r = await runTool({ ...ctxFor(actorOf('admin')), svc }, 'conversion', { from: '2026-11-23', to: '2026-11-29' });
+  const d = JSON.parse(r.result);
+  assert.deepStrictEqual(d.combined, { leads: 16, landed: 9, conversion_pct: 56.3 });
+  assert.deepStrictEqual(d.locations_ranked.map(x => [x.rank, x.location, x.conversion_pct]), [[1, 'A1 Restoration of Dallas', 71.4], [2, 'Patriot Restoration of Boston', 44.4]]);
+  assert.ok(seen[0].includes('count(*) filter (where ("is_active" = true)) as "leads"'), seen[0]);
+  assert.ok(seen[0].includes(`< ('2026-11-29'::date + 1)`), 'the last day is included');
+  // An owner is held to their own locations even though the tool builds its own query.
+  const owner = actorOf('owner');
+  await runTool({ ...ctxFor(owner), svc }, 'conversion', { from: '2026-11-23', to: '2026-11-29' });
+  assert.ok(seen[1].includes(`"location_id" in (`), seen[1]);
+  const bad = JSON.parse((await runTool({ ...ctxFor(actorOf('admin')), svc }, 'conversion', { from: '2026-11-29', to: '2026-11-23' })).result);
+  assert.strictEqual(bad.error, 'bad_request');
+});
+
+test('profit_and_loss: profit, margin and EBITDA from the accounts, with what was added back', async () => {
+  const accounts = [
+    { account_name: 'Sales', account_type: 'Income', amount: 1000 },
+    { account_name: 'Materials', account_type: 'COGS', amount: 300 },
+    { account_name: 'Payroll', account_type: 'Expense', amount: 400 },
+    { account_name: 'Depreciation Expense', account_type: 'Expense', amount: 50 },
+    { account_name: 'Payroll Taxes', account_type: 'Expense', amount: 30 },
+    { account_name: 'Interest Income', account_type: 'OthIncome', amount: 10 },
+  ];
+  const db = fakeDb({ 'rpc:financial_locations': [{ subsidiary_id: 7, subsidiary_name: 'A1 Restoration of Dallas', location_ids: ['x'] }], 'rpc:financial_accounts': accounts });
+  const d = JSON.parse((await runTool(ctxFor(actorOf('admin'), db), 'profit_and_loss', { from_month: '2026-11', to_month: '2026-11' })).result);
+  assert.strictEqual(d.combined.gross_profit, 700);
+  assert.strictEqual(d.combined.gross_margin_pct, 70);
+  assert.strictEqual(d.combined.operating_profit, 220);
+  assert.strictEqual(d.combined.net_profit, 230);
+  assert.strictEqual(d.combined.depreciation_interest_tax_added_back, 50); // payroll taxes are not an add-back
+  assert.strictEqual(d.combined.ebitda, 280);
+  assert.strictEqual(d.largest_expenses[0].account, 'Payroll');
+  assert.match(d.ebitda_note, /adds back/);
+  const none = fakeDb({ 'rpc:financial_locations': [{ subsidiary_id: 7, subsidiary_name: 'A1', location_ids: ['x'] }], 'rpc:financial_accounts': accounts.filter(a => !/Depreciation/.test(a.account_name)) });
+  const n = JSON.parse((await runTool(ctxFor(actorOf('admin'), none), 'profit_and_loss', { from_month: '2026-11', to_month: '2026-11' })).result);
+  assert.strictEqual(n.combined.ebitda, n.combined.net_profit);
+  assert.match(n.ebitda_note, /no depreciation/);
+  // A technician has no financial access.
+  const tech = await runTool(ctxFor(actorOf('technician'), db), 'profit_and_loss', { from_month: '2026-11', to_month: '2026-11' });
+  assert.ok(tech.denied);
+});
+
+test('engine: an empty reply is asked for again on the stronger model, and counted when it stays empty', async () => {
+  const u = { input: 1, cached: 0, cacheWrite: 0, output: 1 };
+  const mk = (name, replies) => { const seen = []; let i = 0; return { name, seen, async chat(req) { seen.push(req); return replies[Math.min(i++, replies.length - 1)]; } }; };
+  const fast = mk('fast', [{ text: '', toolCalls: [], usage: u, stop: 'end_turn' }]);
+  const strong = mk('strong', [{ text: 'Patriot ranks 2nd of 13.', toolCalls: [], usage: u }]);
+  const out = await answer({ model: fast, strongModel: strong, system: 'S', history: [{ role: 'user', text: 'rank?' }], ctx: ctxFor(actorOf('admin')) });
+  assert.strictEqual(out.text, 'Patriot ranks 2nd of 13.');
+  assert.strictEqual(out.failed, 0);
+  assert.strictEqual(strong.seen.length, 1);
+  assert.match(strong.seen[0].system, /Your last reply was empty/);
+  assert.strictEqual(out.usageBy.strong.input, 1);
+  // Still nothing: the fallback line, and it is counted so it shows under Needs a look.
+  const mute = mk('strong', [{ text: '', toolCalls: [], usage: u }]);
+  const out2 = await answer({ model: mk('fast', [{ text: '', toolCalls: [], usage: u }]), strongModel: mute, system: 'S', history: [{ role: 'user', text: 'x' }], ctx: ctxFor(actorOf('admin')) });
+  assert.strictEqual(out2.text, FALLBACK);
+  assert.strictEqual(out2.failed, 1);
+});
+
+test('engine: on the last round the model is told to answer from what it has', async () => {
+  const u = { input: 1, cached: 0, cacheWrite: 0, output: 1 };
+  const seen = [];
+  const model = { name: 'm', async chat(req) { seen.push(req); return req.tools.length ? { text: '', toolCalls: [{ id: 'c' + seen.length, name: 'find_locations', args: { query: 'x' } }], usage: u } : { text: 'Here is what I found.', toolCalls: [], usage: u }; } };
+  const out = await answer({ model, system: 'S', history: [{ role: 'user', text: 'x' }], ctx: ctxFor(actorOf('admin')), maxRounds: 3 });
+  assert.strictEqual(out.text, 'Here is what I found.');
+  assert.strictEqual(seen.length, 3);
+  assert.ok(!/used all your lookups/.test(seen[1].system));
+  assert.match(seen[2].system, /used all your lookups/);
+  assert.strictEqual(seen[2].tools.length, 0);
+});
+
+test('the prompt carries the rules the review called for', () => {
+  const { CORE } = require('../dory/prompt');
+  assert.match(CORE, /pass its ids as location_ids/);
+  assert.match(CORE, /count only real payments/);
+  assert.match(CORE, /profit_and_loss/);
+  assert.match(CORE, /Always finish with an answer in words/);
+});
