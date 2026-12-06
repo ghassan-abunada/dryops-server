@@ -33,10 +33,10 @@ const DATASETS = [
       ['is_active', 'bool', 'Not archived in JobNimbus'], ['landed', 'bool', 'Stage is In Production, Account Receivable or Completed'],
       ['lead_type', 'text', 'Google, Plumber, Other…'], ['lead_source', 'text', 'JobNimbus lead source name'], ['sales_rep', 'text', 'Sales rep'],
       ['insurance_type', 'text', 'Insurance or Not Insurance'], ['insurer', 'text', 'Insurance carrier'], ['has_claim_number', 'bool', 'A claim number is on file'], ['adjuster_name', 'text', 'Adjuster'],
-      ['loss_type', 'text', 'water, fire…'], ['water_category', 'num', 'Water category 1–3'], ['tested', 'bool', 'Testing was done'], ['in_storage', 'bool', 'Contents in storage'],
+      ['loss_type', 'text', 'water, fire…'], ['water_category', 'num', 'Water category 1–3'], ['tested', 'bool', 'Testing was done'], ['in_storage', 'bool', 'Contents in storage'], ['storage_vaults', 'num', '# of vaults in storage (the job\'s "# of Vaults" field)'], ['contents_service', 'text', 'Contents service sold: offsite, manipulation or both'], ['storage_unit_info', 'text', 'Where the contents are stored'],
       ['created_at', 'ts', 'When the job was created in JobNimbus'], ['date_loss', 'date', 'Date of loss'], ['date_start', 'date', 'Work start'], ['date_end', 'date', 'Work end'],
       ['status_changed_at', 'ts', 'When it entered the current status'], ['days_in_status', 'num', 'Days in the current status'],
-      ['invoice_total', 'num', 'Approved invoice total, dollars', MONEY], ['invoice_due', 'num', 'Still due on approved invoices, dollars', MONEY], ['last_invoice_date', 'date', 'Latest invoice date', MONEY],
+      ['invoice_total', 'num', 'Approved invoice total, dollars', MONEY], ['invoice_due', 'num', 'Still due on approved invoices, dollars', MONEY], ['last_invoice_date', 'date', 'Latest invoice date', MONEY], ['storage_monthly_price', 'num', 'Supplemental price: monthly storage charge, dollars', MONEY],
     ],
   },
   {
@@ -70,7 +70,7 @@ const DATASETS = [
     name: 'payments',
     perm: MONEY,
     scope: 'location_id',
-    about: 'One row per payment or credit memo recorded on a job. Collected money is collected_amount (credit memos count as 0); never add up `amount` for collected.',
+    about: 'One row per payment OR credit memo recorded on a job. A credit memo is not a payment: to count payments use count with where is_credit_memo = false, and report credit memos separately. Collected money is collected_amount (credit memos count as 0); never add up `amount` for collected.',
     columns: [
       ['payment_id', 'text', 'Payment id'], ['amount', 'num', 'Amount recorded, dollars (includes credit memos)'], ['is_credit_memo', 'bool', 'A credit memo, not money received'],
       ['collected_amount', 'num', 'Money received, dollars (0 for a credit memo)'], ['paid_at', 'ts', 'When it was recorded'],
@@ -148,10 +148,11 @@ const DATASETS = [
     name: 'google_ad_cost',
     perm: GOOGLE,
     scope: 'location_id',
-    about: 'One row per Google ad account, campaign and day: what Google charged. channel_type LOCAL_SERVICES / PERFORMANCE_MAX are Local Services; SEARCH is PPC and has no location. Divide by paid google_leads for cost per paid lead.',
+    about: 'One row per Google ad account, campaign and day: what Google charged. channel_type LOCAL_SERVICES / PERFORMANCE_MAX are Local Services; SEARCH is PPC and has no location. Divide by paid google_leads for cost per paid lead. Top % (how often the ad showed at the top) = sum(top_impressions) ÷ sum(rated_impressions); absolute top % uses abs_top_impressions.',
     columns: [
       ['account_id', 'text', 'Google ad account'], ['day', 'date', 'Day'], ['campaign_name', 'text', 'Campaign'], ['channel_type', 'text', 'LOCAL_SERVICES, PERFORMANCE_MAX or SEARCH'],
-      ['cost', 'num', 'Charged that day, dollars'], ['impressions', 'num', 'Impressions'], ['clicks', 'num', 'Clicks'], ...LOC,
+      ['cost', 'num', 'Charged that day, dollars'], ['impressions', 'num', 'Impressions'], ['clicks', 'num', 'Clicks'],
+      ['rated_impressions', 'num', 'Impressions on days Google reported a top share'], ['top_impressions', 'num', 'Impressions shown at the top of the results'], ['abs_top_impressions', 'num', 'Impressions shown in the very first position'], ...LOC,
     ],
   },
   {
