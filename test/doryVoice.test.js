@@ -77,3 +77,41 @@ test('the vocabulary carries the person\'s locations and teammates, capped at 10
   assert.ok(v.includes('A1 Restoration of Tulsa') && v.includes('Tarik Sabbah') && v.includes('Wash Your Hands'));
   assert.strictEqual(vocabularyFor({ locations: Array.from({ length: 300 }, (_, i) => `Loc ${i}`) }).length, 100);
 });
+
+test('a library voice is looked up by name, tried by id then by name, and falls back so an answer is never silent', async () => {
+  const wav = Buffer.alloc(44 + 24000 * 2);
+  const ok = { output_audio: { data: wav.toString('base64'), mime_type: 'audio/wav' } };
+  const lib = (accept, rows) => {
+    const seen = [], lookups = [];
+    return {
+      seen, lookups,
+      voices: { list: async (q) => { lookups.push(q); if (rows === 'throw') throw new Error('no such endpoint'); return { voices: rows }; } },
+      interactions: { create: async (body) => { const v = body.generation_config.speech_config[0].voice; seen.push(v); if (!accept.includes(v)) { const e = new Error('unknown voice'); e.status = 400; throw e; } return ok; } },
+    };
+  };
+  // The id works: one lookup, then the same id every time.
+  const a = lib(['voice_abc'], [{ id: 'voice_zzz', display_name: 'Folami' }, { id: 'voice_abc', display_name: 'Fola' }]);
+  const sa = makeSpeaker(undefined, { client: a });
+  await sa.speak({ text: 'one' }); await sa.speak({ text: 'two' });
+  assert.deepStrictEqual(a.seen, ['voice_abc', 'voice_abc']);
+  assert.strictEqual(a.lookups.length, 1);
+  assert.strictEqual(a.lookups[0].search, 'Fola');
+  assert.strictEqual(sa.name, 'gemini:gemini-3.8-flash-lite-tts:Fola=voice_abc');
+  // The id is refused but the name works.
+  const b = lib(['Fola'], [{ id: 'voice_abc', display_name: 'Fola' }]);
+  const sb = makeSpeaker(undefined, { client: b });
+  await sb.speak({ text: 'one' });
+  assert.deepStrictEqual(b.seen, ['voice_abc', 'Fola']);
+  assert.strictEqual(sb.name, 'gemini:gemini-3.8-flash-lite-tts:Fola');
+  // Nothing by that name: the fallback voice speaks, and the log name says so.
+  const c = lib(['Sulafat'], 'throw');
+  const sc = makeSpeaker(undefined, { client: c });
+  const out = await sc.speak({ text: 'one' });
+  assert.ok(out.audio.length > 0);
+  assert.deepStrictEqual(c.seen, ['Fola', 'Sulafat']);
+  assert.strictEqual(sc.name, 'gemini:gemini-3.8-flash-lite-tts:Fola=Sulafat');
+  // A studio voice is never looked up.
+  const d = lib(['Kore'], []);
+  await makeSpeaker('gemini:gemini-3.8-flash-lite-tts:Kore', { client: d }).speak({ text: 'one' });
+  assert.strictEqual(d.lookups.length, 0);
+});
