@@ -7,7 +7,7 @@
 //   speaker.speak({ text })                                     → { audio: Buffer, mime, usage, cost }
 //
 //   DORY_STT = provider:model            default gemini:gemini-3.5-transcribe
-//   DORY_TTS = provider:model[:voice]    default gemini:gemini-3.8-flash-lite-tts:Iapetus
+//   DORY_TTS = provider:model[:voice]    default gemini:gemini-3.8-flash-lite-tts:Sulafat
 //
 // Gemini shapes follow the Interactions API as documented 2026-12-02
 // (aistudio.google.com/docs/transcribe, /docs/speech-generation): snake_case
@@ -120,8 +120,8 @@ function makeTranscriber(spec, opts) {
   throw new Error(`DORY_STT "${spec}": use gemini:<model>`);
 }
 function makeSpeaker(spec, opts) {
-  const [kind, model, voice] = String(spec || 'gemini:gemini-3.8-flash-lite-tts:Iapetus').split(':');
-  if (kind === 'gemini' && model) return geminiSpeaker(model, voice || 'Iapetus', opts);
+  const [kind, model, voice] = String(spec || 'gemini:gemini-3.8-flash-lite-tts:Sulafat').split(':');
+  if (kind === 'gemini' && model) return geminiSpeaker(model, voice || 'Sulafat', opts);
   throw new Error(`DORY_TTS "${spec}": use gemini:<model>[:voice]`);
 }
 
