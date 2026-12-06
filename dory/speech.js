@@ -7,7 +7,7 @@
 //   speaker.speak({ text })                                     → { audio: Buffer, mime, usage, cost }
 //
 //   DORY_STT = provider:model            default gemini:gemini-3.5-transcribe
-//   DORY_TTS = provider:model[:voice]    default gemini:gemini-3.8-flash-lite-tts:Iapetus
+//   DORY_TTS = provider:model[:voice]    default gemini:gemini-3.8-flash-lite-tts:Fola (a library voice, looked up by name)
 //
 // Gemini shapes follow the Interactions API as documented 2026-12-02
 // (aistudio.google.com/docs/transcribe, /docs/speech-generation): snake_case
@@ -92,19 +92,68 @@ function geminiTranscriber(model, opts) {
   };
 }
 
+// The 30 studio voices are named directly. Any other name (say "Fola") is a
+// voice from Google's extended library: it is looked up once by its display
+// name and tried by id, then by name. If none of that speaks, the fallback
+// voice does, so an answer is never left silent over a voice name.
+const PREBUILT_VOICES = new Set(['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Aoede', 'Callirrhoe', 'Autonoe', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina', 'Erinome', 'Algenib', 'Rasalgethi', 'Laomedeia', 'Achernar', 'Alnilam', 'Schedar', 'Gacrux', 'Pulcherrima', 'Achird', 'Zubenelgenubi', 'Vindemiatrix', 'Sadachbia', 'Sadaltager', 'Sulafat']);
+const FALLBACK_VOICE = 'Sulafat';
+const DEFAULT_VOICE = 'Fola';
+
+function isDirectVoice(voice) {
+  return PREBUILT_VOICES.has(voice) || /^voice(key)?_/.test(voice);
+}
+
+/** The values worth trying for a library voice: its id first, then its name, then the fallback. */
+async function voiceCandidates(ai, voice) {
+  if (isDirectVoice(voice)) return [voice];
+  const out = [];
+  try {
+    const r = await ai.voices.list({ search: voice, page_size: 50 });
+    let rows = (r && (r.voices || r.page)) || [];
+    if (!Array.isArray(rows) && r && typeof r[Symbol.asyncIterator] === 'function') {
+      rows = [];
+      for await (const v of r) { rows.push(v); if (rows.length >= 50) break; }
+    }
+    const want = voice.toLowerCase();
+    const name = v => String(v.display_name || v.displayName || '').toLowerCase();
+    const hit = rows.find(v => name(v) === want) || rows.find(v => name(v).split(/[\s(,-]/)[0] === want);
+    if (hit && hit.id) out.push(String(hit.id));
+  } catch (err) {
+    console.error('[dory voice] voice lookup', err.message);
+  }
+  out.push(voice);
+  if (!out.includes(FALLBACK_VOICE)) out.push(FALLBACK_VOICE);
+  return out;
+}
+
 function geminiSpeaker(model, voice, opts) {
   const ai = geminiClient(opts);
   if (!ai) return null;
+  let used = null;       // the value that spoke last time
+  let candidates = null; // resolved once
   return {
-    name: `gemini:${model}:${voice}`, model, voice,
+    // What actually spoke goes in the usage log, so a fallback is visible there.
+    get name() { return `gemini:${model}:${used && used !== voice ? `${voice}=${used}` : voice}`; },
+    model, voice,
     async speak({ text }) {
-      const r = await withRetry(() => ai.interactions.create({
-        model,
-        input: [{ type: 'user_input', content: [{ type: 'text', text }] }],
-        response_format: { type: 'audio' },
-        generation_config: { speech_config: [{ voice }] },
-        store: false,
-      }), 2);
+      if (!candidates) candidates = await voiceCandidates(ai, voice);
+      const order = used ? [used] : candidates;
+      let r = null, lastErr = null;
+      for (const v of order) {
+        try {
+          r = await withRetry(() => ai.interactions.create({
+            model,
+            input: [{ type: 'user_input', content: [{ type: 'text', text }] }],
+            response_format: { type: 'audio' },
+            generation_config: { speech_config: [{ voice: v }] },
+            store: false,
+          }), order.length > 1 ? 0 : 2);
+          if (used !== v) { used = v; if (v !== candidates[0]) console.error(`[dory voice] "${voice}" did not speak; using "${v}"`); }
+          break;
+        } catch (err) { lastErr = err; r = null; }
+      }
+      if (!r) throw lastErr || new Error('the speech model did not answer');
       const out = r.output_audio;
       if (!out || !out.data) throw new Error('the speech model returned no audio');
       const audio = Buffer.from(out.data, 'base64');
@@ -120,8 +169,8 @@ function makeTranscriber(spec, opts) {
   throw new Error(`DORY_STT "${spec}": use gemini:<model>`);
 }
 function makeSpeaker(spec, opts) {
-  const [kind, model, voice] = String(spec || 'gemini:gemini-3.8-flash-lite-tts:Iapetus').split(':');
-  if (kind === 'gemini' && model) return geminiSpeaker(model, voice || 'Iapetus', opts);
+  const [kind, model, voice] = String(spec || `gemini:gemini-3.8-flash-lite-tts:${DEFAULT_VOICE}`).split(':');
+  if (kind === 'gemini' && model) return geminiSpeaker(model, voice || DEFAULT_VOICE, opts);
   throw new Error(`DORY_TTS "${spec}": use gemini:<model>[:voice]`);
 }
 
