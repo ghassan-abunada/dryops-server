@@ -7666,20 +7666,21 @@ require('./lsaImport')(app, {
   express, SUPABASE_URL, SUPABASE_SERVICE_KEY,
   LSA_IMPORT_KEY: (process.env.LSA_IMPORT_KEY || '').trim(),
 });
-// The same leads straight from the Google Ads API (lsaApiSync.js): daily at 05:30 Denver
+// The same leads straight from the Google Ads API (lsaApiSync.js): daily from 06:00 Denver
 // when GOOGLE_ADS_SA_JSON is set; `POST /lsa/api-sync` runs one by hand.
-require('./lsaApiSync')(app, {
+const lsaLeadSync = require('./lsaApiSync')(app, {
   SUPABASE_URL, SUPABASE_SERVICE_KEY,
   LSA_IMPORT_KEY: (process.env.LSA_IMPORT_KEY || '').trim(),
   GOOGLE_ADS_SA_JSON: (process.env.GOOGLE_ADS_SA_JSON || '').trim(),
 });
 // Each Google profile's reviews, rating and last 30 days from the Local Services API
-// (lsaProfileSync.js): one row per account per day, daily from 06:00 Denver;
+// (lsaProfileSync.js): one row per account per day, daily from 05:00 Denver (before the lead sync, which reads it) and again at 14:00;
 // `POST /lsa/profiles-sync` runs one by hand.
 require('./lsaProfileSync')(app, {
   SUPABASE_URL, SUPABASE_SERVICE_KEY,
   LSA_IMPORT_KEY: (process.env.LSA_IMPORT_KEY || '').trim(),
   GOOGLE_ADS_SA_JSON: (process.env.GOOGLE_ADS_SA_JSON || '').trim(),
+  leadSync: lsaLeadSync,
 });
 
 // Dory, the in-app assistant (dory/index.js): answers as the asker through

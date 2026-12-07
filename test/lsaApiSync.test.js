@@ -223,9 +223,35 @@ test("chooseAccounts: an account marked as another company's is never asked, wha
   assert.strictEqual(pick({ excluded: null }).queue.length, 4);
 });
 
-test('dailyDue: from 05:30 Denver, once a day, and never throws on a bad clock', () => {
-  assert.deepStrictEqual(api.dailyDue({ y: 2026, m: 11, d: 16, h: 5, min: 29 }, null), { due: false, dayKey: '2026-11-16' });
-  assert.deepStrictEqual(api.dailyDue({ y: 2026, m: 11, d: 16, h: 5, min: 30 }, '2026-11-15'), { due: true, dayKey: '2026-11-16' });
+test('afternoonDue: once a day, inside the 14:00 hour Denver only', () => {
+  assert.deepStrictEqual(api.afternoonDue({ y: 2026, m: 12, d: 8, h: 13 }, null), { due: false, dayKey: '2026-12-08' });
+  assert.deepStrictEqual(api.afternoonDue({ y: 2026, m: 12, d: 8, h: 14 }, '2026-12-07'), { due: true, dayKey: '2026-12-08' });
+  assert.strictEqual(api.afternoonDue({ y: 2026, m: 12, d: 8, h: 14 }, '2026-12-08').due, false);
+  assert.strictEqual(api.afternoonDue({ y: 2026, m: 12, d: 8, h: 15 }, null).due, false); // a restart later in the day
+  assert.strictEqual(api.afternoonDue(undefined, null).due, false);
+});
+
+test('chooseAccounts: the afternoon pass asks only about stirring accounts with no stored leads', () => {
+  const clients = [client('1'), client('2'), client('3'), client('4'), client('5')];
+  const memory = new Map([
+    ['1', { lead_count: 12, last_checked_at: daysAgo(1) }], // has leads: the morning run's job
+    ['2', { lead_count: 0, last_checked_at: daysAgo(1) }],
+    ['3', { lead_count: 0, last_checked_at: daysAgo(30) }], // stale, but nothing reported
+    ['4', { lead_count: 0, last_checked_at: daysAgo(3) }],
+    // 5: never looked at
+  ]);
+  const pick = (o) => api.chooseAccounts({ clients, memory, nowMs: NOW, stirringOnly: true, ...o });
+  const out = pick({ stirring: new Set(['1', '2', '4']) });
+  assert.deepStrictEqual(out.queue.map((q) => [q.client.id, q.reason]), [['4', 'stirring'], ['2', 'stirring']]);
+  assert.strictEqual(out.counts.stirring, 2);
+  // No report to go by: nothing is asked.
+  assert.deepStrictEqual(pick({ stirring: null }).queue, []);
+  assert.deepStrictEqual(api.chooseAccounts({ clients, memory: null, nowMs: NOW, stirringOnly: true, stirring: new Set(['2']) }).queue, []);
+});
+
+test('dailyDue: from 06:00 Denver, once a day, and never throws on a bad clock', () => {
+  assert.deepStrictEqual(api.dailyDue({ y: 2026, m: 11, d: 16, h: 5, min: 59 }, null), { due: false, dayKey: '2026-11-16' });
+  assert.deepStrictEqual(api.dailyDue({ y: 2026, m: 11, d: 16, h: 6, min: 0 }, '2026-11-15'), { due: true, dayKey: '2026-11-16' });
   assert.strictEqual(api.dailyDue({ y: 2026, m: 11, d: 16, h: 14, min: 0 }, '2026-11-16').due, false);
   assert.strictEqual(api.dailyDue(new Date(), null).due, false);
   assert.strictEqual(api.dailyDue(undefined, null).due, false);

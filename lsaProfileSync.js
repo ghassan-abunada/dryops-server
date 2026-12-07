@@ -30,7 +30,7 @@
 
 const crypto = require('crypto');
 const { keyOk, restDb, loadExcludedAccounts, dropExcluded } = require('./lsaImport');
-const { denverClock } = require('./lsaApiSync');
+const { denverClock, afternoonDue } = require('./lsaApiSync');
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const SCOPE = 'https://www.googleapis.com/auth/adwords';
@@ -238,9 +238,12 @@ function createLsaProfileSync({
  * POST /lsa/profiles-sync?dry=1     Authorization: Bearer <LSA_IMPORT_KEY>
  *   Runs one profile sync and replies with its summary (a couple of dozen requests).
  * GET /lsa/profiles-sync/status → the last finished run.
- * Daily from 06:00 America/Denver when GOOGLE_ADS_SA_JSON is set.
+ * Daily from 05:00 America/Denver when GOOGLE_ADS_SA_JSON is set: an hour before the lead sync,
+ * which reads this report to find accounts that started getting calls. Again in the 14:00 hour,
+ * followed by the lead sync's pass over just those accounts (`leadSync`, the object
+ * mountLsaApiSync returns), so a new account's first leads land the day they come in.
  */
-function mountLsaProfileSync(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, LSA_IMPORT_KEY, GOOGLE_ADS_SA_JSON, db, fetchImpl, schedule = true }) {
+function mountLsaProfileSync(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, LSA_IMPORT_KEY, GOOGLE_ADS_SA_JSON, db, fetchImpl, schedule = true, leadSync = null }) {
   const store = db || restDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY });
   const sync = createLsaProfileSync({ db: store, saJson: GOOGLE_ADS_SA_JSON, ...(fetchImpl ? { fetchImpl } : {}) });
 
@@ -271,25 +274,40 @@ function mountLsaProfileSync(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, LSA_IMPO
 
   if (schedule && sync.configured && SUPABASE_SERVICE_KEY) {
     let lastDay = null;
-    // Plain numbers and every step inside the try: a thrown tick took the whole server
+    let lastAfternoon = null;
+    const morning = async (clock) => {
+      const { y, m, d, h } = clock;
+      if (![y, m, d, h].every(Number.isFinite) || h < 5) return;
+      const day = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      if (day === lastDay) return;
+      // The table is missing until supabase_lsa_account_reports.sql is run: say nothing, try again tomorrow.
+      const there = await sync.storedToday(day).catch(() => null);
+      if (there === null) { lastDay = day; return; }
+      if (!there) {
+        const s = await sync.syncProfiles();
+        if (s.error || !s.stored) return; // not remembered: the next tick tries again
+      }
+      lastDay = day;
+    };
+    // The afternoon look: today's row again (a re-run overwrites it), then the lead sync asks
+    // only about accounts with no stored leads that the report shows with calls or spend.
+    const afternoon = async (clock) => {
+      const { due, dayKey } = afternoonDue(clock, lastAfternoon);
+      if (!due) return;
+      lastAfternoon = dayKey;
+      const s = await sync.syncProfiles();
+      if (s && s.error) console.error('[lsa-profiles] afternoon report failed (the lead pass uses the morning one):', s.error);
+      if (leadSync && typeof leadSync.syncLeads === 'function') {
+        await leadSync.syncLeads({ stirringOnly: true, sinceDays: 14, costDays: 14, label: 'google-ads-api new accounts (afternoon)' });
+      }
+    };
+    // Plain numbers and every step inside a try: a thrown tick took the whole server
     // down once (netsuiteSync, 2026-11-08).
     const tick = async () => {
-      try {
-        const { y, m, d, h } = denverClock();
-        if (![y, m, d, h].every(Number.isFinite) || h < 6) return;
-        const day = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-        if (day === lastDay) return;
-        // The table is missing until supabase_lsa_account_reports.sql is run: say nothing, try again tomorrow.
-        const there = await sync.storedToday(day).catch(() => null);
-        if (there === null) { lastDay = day; return; }
-        if (!there) {
-          const s = await sync.syncProfiles();
-          if (s.error || !s.stored) return; // not remembered: the next tick tries again
-        }
-        lastDay = day;
-      } catch (err) {
-        console.error('[lsa-profiles] daily tick failed:', err && err.message);
-      }
+      let clock;
+      try { clock = denverClock(); } catch (err) { console.error('[lsa-profiles] clock failed:', err && err.message); return; }
+      try { await morning(clock); } catch (err) { console.error('[lsa-profiles] daily tick failed:', err && err.message); }
+      try { await afternoon(clock); } catch (err) { console.error('[lsa-profiles] afternoon tick failed:', err && err.message); }
     };
     setTimeout(tick, 8 * 60 * 1000);
     setInterval(tick, 30 * 60 * 1000);
