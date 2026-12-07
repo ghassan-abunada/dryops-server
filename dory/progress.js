@@ -56,6 +56,7 @@ function stepLabel(name, args, names) {
     case 'count_calls': return `Counting calls${range(a.from, a.to)}${places(a)}`;
     case 'google_paid_leads': return `Adding up paid Google leads and what they cost${range(a.from, a.to)}`;
     case 'google_jobs_landed': return `Counting jobs landed from Google${a.period ? `, by ${words(a.period)}` : ''}`;
+    case 'google_profiles': return `Reading Google profiles: reviews, rating and top of page${range(a.from, a.to)}${places(a)}`;
     case 'job_payments': return `Reading invoices and payments${forJob}`;
     case 'check_payment_in_bank': return `Checking NetSuite for the payment${forJob}`;
     case 'describe_data': return 'Checking which records can answer this';

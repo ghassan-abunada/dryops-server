@@ -34,6 +34,10 @@ function addMonths(ym, n) {
   const d = new Date(Date.UTC(y, m - 1 + n, 1));
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
+function addDays(day, n) {
+  const d = new Date(`${day}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
 function nextDay(day) {
   const d = new Date(`${day}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1);
   return d.toISOString().slice(0, 10);
@@ -566,6 +570,80 @@ const TOOLS = [
       return {
         data: { period: monthly ? 'month' : 'week (Monday to Sunday)', periods: out },
         sources: [{ kind: 'definition', label: 'Jobs from Google = jobs created in the period with lead type Google that are now landed (In Production, Account Receivable or Completed). Paid leads = Google Local Services leads Google charged for, not credited and not in review. True Google conversion = jobs from Google ÷ paid leads.' }],
+      };
+    },
+  },
+  {
+    name: 'google_profiles',
+    perm: ['view_stats', 'view_executive', 'view_call_tracking'],
+    description: 'Google profile performance per location (Google Local Services profiles): total reviews and star rating, NEW REVIEWS gained in a date range, how often the ad showed at the top of Google (top %), Google\'s rolling 30-day paid leads, cost, calls and how many were answered, the weekly budget, and which profiles are worth a look. Use for "how many reviews did we get last week", "how are my Google profiles doing", "what was our top percentage this week". Defaults to the last 7 days. Review history starts 2026-11-23.',
+    parameters: { type: 'object', properties: { from: { type: 'string', description: 'YYYY-MM-DD, first day of the range' }, to: { type: 'string', description: 'YYYY-MM-DD, last day of the range' }, location_ids: LOCATION_IDS }, additionalProperties: false },
+    async run(ctx, { from, to, location_ids }) {
+      const end = isDay(to) ? to : ctx.today;
+      const start = isDay(from) ? from : addDays(end, -6);
+      if (!isDay(end) || !isDay(start) || end < start) throw bad('from and to must be YYYY-MM-DD with to on or after from.');
+      const days = Math.round((Date.parse(end) - Date.parse(start)) / 864e5) + 1;
+      if (days > 92) throw bad('Ask for at most three months at a time.');
+      // The function is service-key only, so the scope passed here is the ONLY
+      // gate: an empty scope must read nothing, and the rows are checked again.
+      const scope = scopeFor(ctx.actor, location_ids);
+      const ids = scope.all ? null : (scope.ids.length ? scope.ids : ['00000000-0000-0000-0000-000000000000']);
+      const rows = (await ctx.svc.rpc('dory_google_profiles', { p_location_ids: ids, p_from: start, p_to: end })) || [];
+      const mine = (Array.isArray(rows) ? rows : []).filter(r => scope.all || scope.ids.includes(String(r.location_id)));
+      const pct = (a, b) => (num(b) > 0 ? Math.round((num(a) / num(b)) * 1000) / 10 : null);
+      const has = (v) => v != null && v !== '';
+      const profiles = mine.map(r => {
+        const answered = pct(r.connected_calls, r.phone_calls);
+        const top = pct(r.top_impressions, r.rated_impressions);
+        const gained = has(r.reviews_gained) ? num(r.reviews_gained) : null;
+        const since = r.gained_since ? String(r.gained_since).slice(0, 10) : null;
+        const watch = [];
+        if (r.as_of && String(r.as_of).slice(0, 10) < addDays(end, -3)) watch.push(`Google has not reported this profile since ${String(r.as_of).slice(0, 10)}`);
+        if (has(r.avg_rating) && num(r.avg_rating) < 4.7) watch.push(`rating ${num(r.avg_rating)}`);
+        if (gained != null && gained < 0) watch.push(`${-gained} fewer reviews than on ${since}`);
+        if (gained === 0 && days >= 7) watch.push('no new reviews in the range');
+        if (answered != null && num(r.phone_calls) >= 5 && answered < 80) watch.push(`answered ${answered}% of Google calls`);
+        if (has(r.phone_responsiveness) && num(r.phone_responsiveness) < 0.8) watch.push(`Google responsiveness score ${Math.round(num(r.phone_responsiveness) * 100)}%`);
+        if (num(r.prev_charged_leads) >= 10 && num(r.charged_leads) <= num(r.prev_charged_leads) * 0.7) watch.push(`paid leads down from ${num(r.prev_charged_leads)} to ${num(r.charged_leads)}`);
+        if (top != null && num(r.rated_impressions) >= 100 && top < 70) watch.push(`top of Google ${top}% of the time`);
+        return {
+          profile: r.business_name || 'Unnamed profile', location: r.location_name || 'Other', as_of: r.as_of ? String(r.as_of).slice(0, 10) : null,
+          reviews: has(r.total_reviews) ? num(r.total_reviews) : null, rating: has(r.avg_rating) ? num(r.avg_rating) : null,
+          new_reviews: gained, ...(since && since > start ? { new_reviews_counted_from: since } : {}),
+          top_pct: top, abs_top_pct: pct(r.abs_top_impressions, r.rated_impressions),
+          paid_leads_30d: num(r.charged_leads), paid_leads_prev_30d: num(r.prev_charged_leads), cost_30d: money(r.cost),
+          google_calls_30d: num(r.phone_calls), answered_pct: answered,
+          responsiveness_pct: has(r.phone_responsiveness) ? Math.round(num(r.phone_responsiveness) * 100) : null, weekly_budget: has(r.weekly_budget) ? money(r.weekly_budget) : null,
+          ...(watch.length ? { worth_a_look: watch } : {}),
+          _rated: num(r.rated_impressions), _top: num(r.top_impressions), _abs: num(r.abs_top_impressions),
+        };
+      });
+      const sum = (f) => profiles.reduce((t, p) => t + (f(p) || 0), 0);
+      const rated = sum(p => p._rated), reviewsAll = sum(p => p.reviews);
+      const flagged = profiles.filter(p => p.worth_a_look).sort((a, b) => b.worth_a_look.length - a.worth_a_look.length || (a.rating || 5) - (b.rating || 5));
+      const strip = ({ _rated, _top, _abs, ...p }) => p;
+      const few = profiles.length <= 12;
+      const byGain = profiles.filter(p => p.new_reviews != null).sort((a, b) => b.new_reviews - a.new_reviews);
+      const slim = (p) => ({ profile: p.profile, location: p.location, new_reviews: p.new_reviews, reviews: p.reviews, rating: p.rating });
+      return {
+        data: {
+          from: start, to: end,
+          total: {
+            profiles: profiles.length,
+            new_reviews: profiles.some(p => p.new_reviews != null) ? sum(p => p.new_reviews) : null,
+            reviews: reviewsAll,
+            average_rating: reviewsAll ? Math.round((sum(p => (p.rating || 0) * (p.reviews || 0)) / reviewsAll) * 100) / 100 : null,
+            top_pct: pct(sum(p => p._top), rated), abs_top_pct: pct(sum(p => p._abs), rated),
+            paid_leads_30d: sum(p => p.paid_leads_30d), paid_leads_prev_30d: sum(p => p.paid_leads_prev_30d), cost_30d: money(sum(p => p.cost_30d)),
+            answered_pct: pct(mine.reduce((t, r) => t + num(r.connected_calls), 0), mine.reduce((t, r) => t + num(r.phone_calls), 0)),
+            profiles_worth_a_look: flagged.length,
+          },
+          ...(few
+            ? { profiles: profiles.sort((a, b) => (b.new_reviews || 0) - (a.new_reviews || 0)).map(strip) }
+            : { worth_a_look: flagged.slice(0, 14).map(strip), most_new_reviews: byGain.slice(0, 8).map(slim), fewest_new_reviews: byGain.slice(-5).reverse().map(slim), listed: 'Only part of the profiles are listed; name a location for its full figures.' }),
+          ...(profiles.length ? {} : { note: 'No Google Local Services profile is assigned to these locations (a profile counts for the location of the tracking number its account is on).' }),
+        },
+        sources: [{ kind: 'definition', label: 'New reviews = Google\'s review count on the morning after the range minus the count on the morning it started (DryOps saves the count once a day; history starts Nov 23, 2026). Google refreshes that count every few days, not daily, so a review can show up a few days after it was left and a short range can read low or high. Rating, paid leads, cost and calls are Google\'s own rolling 30 days as of the profile\'s latest day. Top % = Local Services ad impressions shown at the top ÷ impressions Google rated, for the range. "Worth a look" is a prompt to check, not a fault.' }],
       };
     },
   },

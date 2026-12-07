@@ -93,6 +93,7 @@ const EXPECT = {
   count_calls: ['admin', 'executive', 'expansion_manager'],
   google_paid_leads: ['admin', 'owner', 'executive', 'expansion_manager'],
   google_jobs_landed: ['admin', 'owner', 'executive', 'expansion_manager'],
+  google_profiles: ['admin', 'owner', 'executive', 'expansion_manager'],
   job_payments: ['admin', 'owner', 'executive', 'expansion_manager'],
   check_payment_in_bank: ['admin', 'owner', 'executive', 'expansion_manager'],
 };
@@ -821,4 +822,43 @@ test('the prompt carries the rules the review called for', () => {
   assert.match(CORE, /count only real payments/);
   assert.match(CORE, /profit_and_loss/);
   assert.match(CORE, /Always finish with an answer in words/);
+});
+
+test('google_profiles: new reviews, top %, health flags, and the owner scope on the service read', async () => {
+  const row = (o) => ({ account_id: '1', business_name: 'A1 North Texas', location_id: LOC_A, location_name: 'A1 Dallas', as_of: '2026-12-07', total_reviews: 834, avg_rating: 5, gained_since: '2026-11-30', reviews_gained: 17, period_days: 30, charged_leads: 50, prev_charged_leads: 50, cost: 13014.85, prev_cost: 12000, phone_calls: 56, connected_calls: 49, weekly_budget: 3128.02, phone_responsiveness: 0.78, rated_impressions: 1303, top_impressions: 1293, abs_top_impressions: 700, ...o });
+  const svc = fakeDb({ 'rpc:dory_google_profiles': [
+    row({}),
+    row({ account_id: '2', business_name: 'Slow One', total_reviews: 100, avg_rating: 4.2, reviews_gained: 0, charged_leads: 6, prev_charged_leads: 20, phone_calls: 10, connected_calls: 5, phone_responsiveness: 0.95, rated_impressions: 200, top_impressions: 100, abs_top_impressions: 20 }),
+    row({ account_id: '3', business_name: 'Someone else', location_id: LOC_B, location_name: 'Other City' }),
+  ] });
+  const r = await runTool(ctxFor(actorOf('owner'), fakeDb(), svc), 'google_profiles', { from: '2026-11-30', to: '2026-12-06', location_ids: [LOC_A, LOC_B] });
+  assert.strictEqual(r.ok, true);
+  const d = JSON.parse(r.result);
+  // The owner only holds LOC_A: the other location is neither asked for nor kept.
+  const call = svc.calls.find(c => c.startsWith('rpc:dory_google_profiles'));
+  assert.ok(call.includes(LOC_A) && !call.includes(LOC_B));
+  assert.strictEqual(d.total.profiles, 2);
+  assert.strictEqual(d.total.new_reviews, 17);
+  assert.strictEqual(d.total.top_pct, 92.7); // (1293 + 100) / (1303 + 200)
+  assert.strictEqual(d.total.profiles_worth_a_look, 2);
+  const a1 = d.profiles.find(p => p.profile === 'A1 North Texas');
+  assert.strictEqual(a1.new_reviews, 17);
+  assert.strictEqual(a1.top_pct, 99.2);
+  assert.strictEqual(a1.answered_pct, 87.5);
+  assert.deepStrictEqual(a1.worth_a_look, ['Google responsiveness score 78%']);
+  const slow = d.profiles.find(p => p.profile === 'Slow One');
+  assert.deepStrictEqual(slow.worth_a_look, ['rating 4.2', 'no new reviews in the range', 'answered 50% of Google calls', 'paid leads down from 20 to 6', 'top of Google 50% of the time']);
+  assert.ok(!('_rated' in a1));
+});
+
+test('google_profiles: defaults to the last 7 days, and an empty scope asks for nothing real', async () => {
+  const svc = fakeDb();
+  const r = await runTool(ctxFor(actorOf('owner'), fakeDb(), svc), 'google_profiles', { location_ids: [LOC_B] });
+  const call = svc.calls.find(c => c.startsWith('rpc:dory_google_profiles'));
+  assert.match(call, /00000000-0000-0000-0000-000000000000/);
+  assert.match(call, /"p_from":"2026-11-25","p_to":"2026-12-01"/);
+  assert.strictEqual(JSON.parse(r.result).total.profiles, 0);
+  const all = fakeDb();
+  await runTool(ctxFor(actorOf('admin'), fakeDb(), all), 'google_profiles', {});
+  assert.match(all.calls.find(c => c.startsWith('rpc:dory_google_profiles')), /"p_location_ids":null/);
 });
