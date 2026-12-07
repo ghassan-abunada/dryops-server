@@ -288,10 +288,14 @@ function summarizeConversations(results) {
  * a lead and a conversation request), then accounts never looked at, then accounts with
  * no leads whose last look is older than `staleDays` (at most `emptyPerRun`, oldest
  * first), so the hundreds of empty accounts cost a few requests a day, not hundreds.
+ * `stirring` (Set of account ids) = accounts Google's own daily account report shows with
+ * calls, charged leads or spend: one of these that we hold no leads for is asked every run,
+ * right after the active ones, never left for its weekly turn (a new account's first leads
+ * were missed for a week that way, 2026-12-07).
  * `full`, `only` and a missing memory table take every (matching) account, least
  * recently looked at first, so a backfill cut short by the budget continues next time.
  */
-function chooseAccounts({ clients, memory = null, nowMs = Date.now(), full = false, only = null, emptyPerRun = 150, staleDays = 7, budget = Infinity, conversations = true, excluded = null }) {
+function chooseAccounts({ clients, memory = null, nowMs = Date.now(), full = false, only = null, emptyPerRun = 150, staleDays = 7, budget = Infinity, conversations = true, excluded = null, stirring = null }) {
   let pool = dropExcluded(clients, excluded).kept.filter((c) => c.status === 'ENABLED');
   const enabled = pool.length;
   if (only && only.size) pool = pool.filter((c) => only.has(c.id) || (c.managers || []).some((m) => only.has(m)));
@@ -307,11 +311,12 @@ function chooseAccounts({ clients, memory = null, nowMs = Date.now(), full = fal
     return { queue: tag(take, full ? 'full' : only && only.size ? 'only' : 'all'), counts: { enabled, matched: pool.length, active: 0, fresh: 0, stale: 0, deferred: all.length - take.length } };
   }
 
-  const active = []; const fresh = []; const stale = []; let waiting = 0;
+  const active = []; const fresh = []; const stale = []; let waiting = 0; let stirred = 0;
   for (const c of pool) {
     const m = mem(c);
     if (!m || !m.last_checked_at) fresh.push(c);
     else if (Number(m.lead_count) > 0) active.push(c);
+    else if (stirring && stirring.has(c.id)) { active.push(c); stirred++; }
     else if (nowMs - checked(c) >= staleDays * 86400000) stale.push(c);
     else waiting++;
   }
@@ -326,10 +331,23 @@ function chooseAccounts({ clients, memory = null, nowMs = Date.now(), full = fal
   return {
     queue: [...tag(takeActive, 'active'), ...tag(takeFresh, 'fresh'), ...tag(takeStale, 'stale')],
     counts: {
-      enabled, matched: pool.length, active: takeActive.length, fresh: takeFresh.length, stale: takeStale.length,
+      enabled, matched: pool.length, active: takeActive.length, fresh: takeFresh.length, stale: takeStale.length, stirring: stirred,
       deferred: (active.length - takeActive.length) + (fresh.length - takeFresh.length) + (stale.length - takeStale.length), waiting,
     },
   };
+}
+
+/**
+ * Accounts whose daily account report (lsa_account_reports, written by lsaProfileSync) shows
+ * something happening: calls, connected calls, charged leads or spend in Google's own 30 days. Pure.
+ */
+function stirringAccounts(rows) {
+  const out = new Set();
+  for (const r of rows || []) {
+    if (!r || !r.account_id) continue;
+    if (Number(r.phone_calls) > 0 || Number(r.connected_calls) > 0 || Number(r.charged_leads) > 0 || Number(r.cost) > 0) out.add(String(r.account_id));
+  }
+  return out;
 }
 
 /** Wall clock in America/Denver as plain numbers (never a Date: see dailyDue). */
@@ -476,6 +494,23 @@ function createLsaApiSync({
     }
     if (has.cost && has.memory && !has.costAt) {
       try { await db.select('lsa_api_accounts', 'select=last_cost_at&limit=1'); has.costAt = true; } catch { /* cost still loads; the order of accounts is just not remembered */ }
+    }
+  }
+
+  /** The last three days of account reports that show activity. No table or a failed read = no hint, the sync goes on. */
+  async function loadStirring(nowMs) {
+    try {
+      const since = new Date(nowMs - 3 * 86400000).toISOString().slice(0, 10);
+      const rows = [];
+      for (let offset = 0; ; offset += 1000) {
+        const page = await db.select('lsa_account_reports', `select=account_id,phone_calls,connected_calls,charged_leads,cost&day=gte.${since}&or=(phone_calls.gt.0,connected_calls.gt.0,charged_leads.gt.0,cost.gt.0)&order=account_id,day&limit=1000&offset=${offset}`);
+        rows.push(...page);
+        if (page.length < 1000) break;
+      }
+      return stirringAccounts(rows);
+    } catch (err) {
+      log.warn('[lsa-api] account reports not read (accounts with no leads keep their weekly turn):', err && err.message);
+      return null;
     }
   }
 
@@ -734,8 +769,9 @@ function createLsaApiSync({
   async function leadPasses(run, { clients, memory, memoryRows, sinceDays, full, only, excluded, label }) {
     const s = run.summary;
     const nowMs = now().getTime();
+    const stirring = memory && !full && !(only && only.size) ? await loadStirring(nowMs) : null;
     const { queue, counts } = chooseAccounts({
-      clients, memory, nowMs, full, only, excluded, emptyPerRun, budget: run.cap - run.ops - 5, conversations: has.conversations,
+      clients, memory, nowMs, full, only, excluded, emptyPerRun, budget: run.cap - run.ops - 5, conversations: has.conversations, stirring,
     });
     s.selection = counts;
     const day = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -979,6 +1015,6 @@ function mountLsaApiSync(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, LSA_IMPORT_K
 module.exports = mountLsaApiSync;
 Object.assign(module.exports, {
   API_OWNED, API_LOGGED, LEAD_QUERY, CONVERSATION_QUERY, CLIENT_QUERY, COST_QUERY, LEAD_CHANNELS,
-  apiCharge, apiHashOf, apiLeadRow, apiCostRow, chooseCostAccounts, diffApiLeads, mergedRow, summarizeConversations, chooseAccounts,
+  apiCharge, apiHashOf, apiLeadRow, apiCostRow, chooseCostAccounts, diffApiLeads, mergedRow, summarizeConversations, chooseAccounts, stirringAccounts,
   denverClock, dailyDue, adsError, canon, createLsaApiSync,
 });
