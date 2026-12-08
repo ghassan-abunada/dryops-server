@@ -34,7 +34,7 @@ function resolvePermissions(role, overrides) {
 }
 
 // profile = a profiles row with app_roles(permissions) embedded.
-function buildActor(profile) {
+function buildActor(profile, opts) {
   if (!profile || !profile.id) return null;
   const ids = Array.isArray(profile.location_ids) && profile.location_ids.length
     ? profile.location_ids
@@ -42,7 +42,9 @@ function buildActor(profile) {
   const role = ROLES.includes(profile.role) ? profile.role : null;
   // lead_source (referral partners) and unknown roles get no Dory at all.
   if (!role) return null;
-  if (profile.is_demo) return null;
+  // Demo logins get no Dory, except the presentation logins listed in
+  // dory_settings.demo_profile_ids (dory/index.js loadActor decides that).
+  if (profile.is_demo && !(opts && opts.demoAllowed)) return null;
   return {
     id: String(profile.id),
     role,

@@ -288,10 +288,15 @@ function summarizeConversations(results) {
  * a lead and a conversation request), then accounts never looked at, then accounts with
  * no leads whose last look is older than `staleDays` (at most `emptyPerRun`, oldest
  * first), so the hundreds of empty accounts cost a few requests a day, not hundreds.
+ * `stirring` (Set of account ids) = accounts Google's own daily account report shows with
+ * calls, charged leads or spend: one of these that we hold no leads for is asked every run,
+ * right after the active ones, never left for its weekly turn (a new account's first leads
+ * were missed for a week that way, 2026-12-07).
+ * `stirringOnly` (the afternoon pass) asks about those accounts and nothing else.
  * `full`, `only` and a missing memory table take every (matching) account, least
  * recently looked at first, so a backfill cut short by the budget continues next time.
  */
-function chooseAccounts({ clients, memory = null, nowMs = Date.now(), full = false, only = null, emptyPerRun = 150, staleDays = 7, budget = Infinity, conversations = true, excluded = null }) {
+function chooseAccounts({ clients, memory = null, nowMs = Date.now(), full = false, only = null, emptyPerRun = 150, staleDays = 7, budget = Infinity, conversations = true, excluded = null, stirring = null, stirringOnly = false }) {
   let pool = dropExcluded(clients, excluded).kept.filter((c) => c.status === 'ENABLED');
   const enabled = pool.length;
   if (only && only.size) pool = pool.filter((c) => only.has(c.id) || (c.managers || []).some((m) => only.has(m)));
@@ -301,22 +306,30 @@ function chooseAccounts({ clients, memory = null, nowMs = Date.now(), full = fal
   const room = Math.max(0, Math.floor(budget));
   const tag = (list, reason) => list.map((client) => ({ client, reason }));
 
-  if (full || (only && only.size) || !memory) {
+  if (!stirringOnly && (full || (only && only.size) || !memory)) {
     const all = [...pool].sort(oldestFirst);
     const take = all.slice(0, room);
     return { queue: tag(take, full ? 'full' : only && only.size ? 'only' : 'all'), counts: { enabled, matched: pool.length, active: 0, fresh: 0, stale: 0, deferred: all.length - take.length } };
   }
 
-  const active = []; const fresh = []; const stale = []; let waiting = 0;
+  const active = []; const fresh = []; const stale = []; const stir = []; let waiting = 0;
   for (const c of pool) {
     const m = mem(c);
     if (!m || !m.last_checked_at) fresh.push(c);
     else if (Number(m.lead_count) > 0) active.push(c);
+    else if (stirring && stirring.has(c.id)) stir.push(c);
     else if (nowMs - checked(c) >= staleDays * 86400000) stale.push(c);
     else waiting++;
   }
-  [active, fresh, stale].forEach((l) => l.sort(oldestFirst));
   const perActive = conversations ? 2 : 1;
+  if (stirringOnly) {
+    stir.sort(oldestFirst);
+    const take = stir.slice(0, Math.floor(room / perActive));
+    return { queue: tag(take, 'stirring'), counts: { enabled, matched: pool.length, active: 0, fresh: 0, stale: 0, stirring: take.length, deferred: stir.length - take.length, waiting: 0 } };
+  }
+  const stirred = stir.length;
+  active.push(...stir);
+  [active, fresh, stale].forEach((l) => l.sort(oldestFirst));
   const takeActive = active.slice(0, Math.floor(room / perActive));
   // Some of the others will turn out to have leads and want a conversation request too.
   let left = Math.floor((room - takeActive.length * perActive) * (conversations ? 0.85 : 1));
@@ -326,10 +339,23 @@ function chooseAccounts({ clients, memory = null, nowMs = Date.now(), full = fal
   return {
     queue: [...tag(takeActive, 'active'), ...tag(takeFresh, 'fresh'), ...tag(takeStale, 'stale')],
     counts: {
-      enabled, matched: pool.length, active: takeActive.length, fresh: takeFresh.length, stale: takeStale.length,
+      enabled, matched: pool.length, active: takeActive.length, fresh: takeFresh.length, stale: takeStale.length, stirring: stirred,
       deferred: (active.length - takeActive.length) + (fresh.length - takeFresh.length) + (stale.length - takeStale.length), waiting,
     },
   };
+}
+
+/**
+ * Accounts whose daily account report (lsa_account_reports, written by lsaProfileSync) shows
+ * something happening: calls, connected calls, charged leads or spend in Google's own 30 days. Pure.
+ */
+function stirringAccounts(rows) {
+  const out = new Set();
+  for (const r of rows || []) {
+    if (!r || !r.account_id) continue;
+    if (Number(r.phone_calls) > 0 || Number(r.connected_calls) > 0 || Number(r.charged_leads) > 0 || Number(r.cost) > 0) out.add(String(r.account_id));
+  }
+  return out;
 }
 
 /** Wall clock in America/Denver as plain numbers (never a Date: see dailyDue). */
@@ -341,12 +367,24 @@ function denverClock(date = new Date()) {
   return { y: get('year'), m: get('month'), d: get('day'), h: get('hour'), min: get('minute') };
 }
 
-/** Is the daily run due? From 05:30 Denver, once per calendar day. `clock` = denverClock(). */
+/**
+ * Is the daily run due? From 06:00 Denver, once per calendar day. `clock` = denverClock().
+ * The account report (lsaProfileSync) runs from 05:00, so this run reads a fresh one when it
+ * decides which accounts with no stored leads to ask about; it never waits for it.
+ */
 function dailyDue(clock, lastDay) {
   const { y, m, d, h, min } = clock || {};
   if (![y, m, d, h, min].every(Number.isFinite)) return { due: false, dayKey: lastDay || null };
   const dayKey = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-  return { due: dayKey !== lastDay && (h > 5 || (h === 5 && min >= 30)), dayKey };
+  return { due: dayKey !== lastDay && h >= 6, dayKey };
+}
+
+/** Is the afternoon pass due? Once a day, inside the 14:00 hour Denver only (a restart at night does not run it). */
+function afternoonDue(clock, lastDay) {
+  const { y, m, d, h } = clock || {};
+  if (![y, m, d, h].every(Number.isFinite)) return { due: false, dayKey: lastDay || null };
+  const dayKey = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  return { due: dayKey !== lastDay && h === 14, dayKey };
 }
 
 class AdsError extends Error {
@@ -476,6 +514,23 @@ function createLsaApiSync({
     }
     if (has.cost && has.memory && !has.costAt) {
       try { await db.select('lsa_api_accounts', 'select=last_cost_at&limit=1'); has.costAt = true; } catch { /* cost still loads; the order of accounts is just not remembered */ }
+    }
+  }
+
+  /** The last three days of account reports that show activity. No table or a failed read = no hint, the sync goes on. */
+  async function loadStirring(nowMs) {
+    try {
+      const since = new Date(nowMs - 3 * 86400000).toISOString().slice(0, 10);
+      const rows = [];
+      for (let offset = 0; ; offset += 1000) {
+        const page = await db.select('lsa_account_reports', `select=account_id,phone_calls,connected_calls,charged_leads,cost&day=gte.${since}&or=(phone_calls.gt.0,connected_calls.gt.0,charged_leads.gt.0,cost.gt.0)&order=account_id,day&limit=1000&offset=${offset}`);
+        rows.push(...page);
+        if (page.length < 1000) break;
+      }
+      return stirringAccounts(rows);
+    } catch (err) {
+      log.warn('[lsa-api] account reports not read (accounts with no leads keep their weekly turn):', err && err.message);
+      return null;
     }
   }
 
@@ -704,7 +759,7 @@ function createLsaApiSync({
   let last = null;    // summary of the last finished run
   let seq = 0;
 
-  async function execute(run, { sinceDays, full, only, label, costDays, costOnly }) {
+  async function execute(run, { sinceDays, full, only, label, costDays, costOnly, stirringOnly = false }) {
     const s = run.summary;
     await probe({ cost: costDays > 0 });
     s.sql_applied = { accounts: has.memory, conversations: has.conversations, cost: has.cost };
@@ -721,21 +776,29 @@ function createLsaApiSync({
     s.clients = clients.length;
     const memory = has.memory ? await loadMemory() : null;
     const memoryRows = new Map(); // what the lead pass learned about each account it asked
-    if (!costOnly) await leadPasses(run, { clients, memory, memoryRows, sinceDays, full, only, excluded, label });
+    if (!costOnly) await leadPasses(run, { clients, memory, memoryRows, sinceDays, full, only, excluded, label, stirringOnly });
     if (!(costDays > 0) || !has.cost) return;
+    // The afternoon pass: spend only for the accounts it just found leads on, none otherwise.
+    let costOnlyFor = only;
+    if (stirringOnly) {
+      costOnlyFor = new Set([...memoryRows].filter(([, m]) => Number(m && m.lead_count) > 0).map(([id]) => id));
+      if (!costOnlyFor.size) return;
+    }
     // Cost is an extra: whatever goes wrong here, the leads above are already stored.
-    try { await costPass(run, { clients, memory, memoryRows, only, excluded, costDays, leadsRan: !costOnly }); } catch (err) {
+    try { await costPass(run, { clients, memory, memoryRows, only: costOnlyFor, excluded, costDays, leadsRan: !costOnly }); } catch (err) {
       s.cost_error = String((err && err.message) || err).slice(0, 300);
       run.fail('cost pass', err);
     }
   }
 
   /** Steps 3 and 4: leads, then conversations, then the account memory. */
-  async function leadPasses(run, { clients, memory, memoryRows, sinceDays, full, only, excluded, label }) {
+  async function leadPasses(run, { clients, memory, memoryRows, sinceDays, full, only, excluded, label, stirringOnly = false }) {
     const s = run.summary;
     const nowMs = now().getTime();
+    const stirring = memory && !full && !(only && only.size) ? await loadStirring(nowMs) : null;
+    s.stirring_only = !!stirringOnly;
     const { queue, counts } = chooseAccounts({
-      clients, memory, nowMs, full, only, excluded, emptyPerRun, budget: run.cap - run.ops - 5, conversations: has.conversations,
+      clients, memory, nowMs, full, only, excluded, emptyPerRun, budget: run.cap - run.ops - 5, conversations: has.conversations, stirring, stirringOnly,
     });
     s.selection = counts;
     const day = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -836,7 +899,7 @@ function createLsaApiSync({
    *   costDays   campaign cost per day for the last N days (default 14, 0 = no cost pass, at most 400)
    *   costOnly   skip the leads and conversations (cost history backfill)
    */
-  async function syncLeads({ sinceDays = 14, full = false, only = null, dryRun = false, label = null, costDays = 14, costOnly = false } = {}) {
+  async function syncLeads({ sinceDays = 14, full = false, only = null, dryRun = false, label = null, costDays = 14, costOnly = false, stirringOnly = false } = {}) {
     if (!configured) return { error: 'GOOGLE_ADS_SA_JSON is not set or not a service account key' };
     if (running) return { error: 'a sync is already running', run_id: running.summary.run_id };
     const days = Math.min(400, Math.max(1, Math.floor(Number(sinceDays)) || 14));
@@ -866,7 +929,7 @@ function createLsaApiSync({
       if (run.cap < 20) throw new Error(`Google Ads request budget is spent (${ops24h()} in the last 24 hours)`);
       const what = full ? 'full' : `${days}d`;
       await execute(run, {
-        sinceDays: days, full: !!full, only: onlySet, costDays: cost, costOnly: !!costOnly,
+        sinceDays: days, full: !!full, only: onlySet, costDays: cost, costOnly: !!costOnly, stirringOnly: !!stirringOnly && !full && !onlySet.size && !costOnly,
         label: label || `google-ads-api ${what}${onlySet.size ? ` only=${[...onlySet].join(',')}`.slice(0, 120) : ''}`,
       });
     } catch (err) {
@@ -911,7 +974,9 @@ function createLsaApiSync({
  *   cost_days = days of campaign cost to (re)load, 0 for none, at most 400; full=1 does not
  *   lengthen it. cost_only=1 skips the leads, for loading cost history.
  * GET /lsa/api-sync/status → the running and the last finished run.
- * Daily at 05:30 America/Denver (14 days of leads and of cost) when GOOGLE_ADS_SA_JSON is set.
+ * Daily from 06:00 America/Denver (14 days of leads and of cost) when GOOGLE_ADS_SA_JSON is set.
+ * lsaProfileSync also calls syncLeads({ stirringOnly: true }) in the afternoon, after a fresh
+ * account report: only accounts with no stored leads that the report shows with calls or spend.
  */
 function mountLsaApiSync(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, LSA_IMPORT_KEY, GOOGLE_ADS_SA_JSON, db, fetchImpl, schedule = true }) {
   const store = db || restDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY });
@@ -979,6 +1044,6 @@ function mountLsaApiSync(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, LSA_IMPORT_K
 module.exports = mountLsaApiSync;
 Object.assign(module.exports, {
   API_OWNED, API_LOGGED, LEAD_QUERY, CONVERSATION_QUERY, CLIENT_QUERY, COST_QUERY, LEAD_CHANNELS,
-  apiCharge, apiHashOf, apiLeadRow, apiCostRow, chooseCostAccounts, diffApiLeads, mergedRow, summarizeConversations, chooseAccounts,
+  apiCharge, apiHashOf, apiLeadRow, apiCostRow, chooseCostAccounts, diffApiLeads, mergedRow, summarizeConversations, chooseAccounts, stirringAccounts, afternoonDue,
   denverClock, dailyDue, adsError, canon, createLsaApiSync,
 });

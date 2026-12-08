@@ -44,6 +44,7 @@ function clientPhoneCol(job) {
 
 module.exports = function mountJobSync(app, deps) {
   const { SUPABASE_URL, SUPABASE_SERVICE_KEY, jnGetJobFull, jnFetchUpdatedSince, jnJobFields, sbSelect, requireAuth, loadActor } = deps;
+  const leadSourceSync = deps.leadSourceSync || null; // absent in tests
   // JN sales_rep user id → jobs.sales_rep_profile_id (salesRep.js); absent in tests.
   const salesRepProfileCol = deps.salesRepProfileCol || (async () => ({}));
   const RECONCILE_MINUTES = Math.max(5, Number(process.env.JOB_RECONCILE_MINUTES) || 30);
@@ -61,13 +62,20 @@ module.exports = function mountJobSync(app, deps) {
     // while; a webhook landing in between carries newer data. Only write when
     // JobNimbus's own stamp on this record is not older than the one we hold.
     const stamp = row.jn_updated ? `&or=(jn_updated.is.null,jn_updated.lte.${encodeURIComponent(row.jn_updated)})` : '';
-    const select = 'id,jn_id,number,name,status,record_type,description,insurer,claim_number,adjuster_name,insurance_type,tested,date_loss,cat,lead_type,sales_rep,sales_rep_profile_id,in_storage,storage_vaults,storage_monthly_price,jn_updated,last_synced';
+    const select = 'id,jn_id,number,name,status,record_type,description,insurer,claim_number,adjuster_name,insurance_type,tested,date_loss,cat,lead_type,sales_rep,sales_rep_profile_id,in_storage,storage_vaults,storage_monthly_price,jn_updated,last_synced,location_id,jn_source_id,lead_source_company_id';
     const r = await fetch(`${SUPABASE_URL}/rest/v1/jobs?jn_id=eq.${encodeURIComponent(String(jnid))}${stamp}&select=${select}`, {
       method: 'PATCH', headers: sbHeaders, body: JSON.stringify(row),
     });
     if (!r.ok) throw new Error(`jobs patch ${r.status} ${(await r.text()).slice(0, 200)}`);
     const rows = await r.json().catch(() => []);
-    if (Array.isArray(rows) && rows[0]) return rows[0];
+    if (Array.isArray(rows) && rows[0]) {
+      // The JobNimbus source → the DryOps lead source linked to it (leadSourceSync.js).
+      if (leadSourceSync && row.jn_source_id !== undefined) {
+        const written = await leadSourceSync.applyToJnJob(rows[0].jn_id, rows[0]);
+        if (written) rows[0].lead_source_company_id = written;
+      }
+      return rows[0];
+    }
     // Nothing matched: not mirrored, or we already hold something newer — return what we hold.
     const [held] = await sbSelect('jobs', `select=${select}&jn_id=eq.${encodeURIComponent(String(jnid))}`);
     return held || null;

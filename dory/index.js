@@ -82,8 +82,9 @@ function userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, token, fetchImpl = fetch
 }
 
 module.exports = function mountDory(app, deps) {
-  const { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push } = deps;
+  const { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push, jnGet } = deps;
   const busy = new Set(); // one question at a time per person
+  const progress = require('./progress').makeProgress(); // what the question in flight is doing
   const modelCache = new Map();
 
   // Read-only SuiteQL against NetSuite with the credentials the Financials sync
@@ -101,6 +102,16 @@ module.exports = function mountDory(app, deps) {
     }
     const res = await suiteql({ ...nsCred, q, limit: 200 });
     return res.items || [];
+  }
+
+  // A job's notes, live from JobNimbus: people's notes of the last 12 months, newest first.
+  async function jnNotes(jnId) {
+    const { fetchActivities, isHuman, plainNote } = require('../noteReader');
+    const since = Math.floor(Date.now() / 1000) - 365 * 86400;
+    const acts = await fetchActivities({ jnGet, tag: 'dory' }, [jnId], since, { jn_requests: 0 });
+    return acts.filter(isHuman)
+      .sort((a, b) => (b.date_created || 0) - (a.date_created || 0))
+      .map(a => ({ date: new Date((a.date_created || 0) * 1000).toISOString().slice(0, 10), by: a.created_by_name || null, kind: a.record_type_name || null, text: plainNote(a.note).slice(0, 700) }));
   }
 
   function modelFor(spec) {
@@ -123,8 +134,29 @@ module.exports = function mountDory(app, deps) {
   }
 
   async function loadActor(req) {
-    const rows = await sbGet(`profiles?id=eq.${enc(req.userId)}&select=id,role,full_name,location_id,location_ids,jn_user_id,is_demo,app_roles(permissions)`);
-    return buildActor(rows && rows[0]);
+    const sel = 'id,role,full_name,location_id,location_ids,jn_user_id,is_demo,app_roles(permissions)';
+    const rows = await sbGet(`profiles?id=eq.${enc(req.userId)}&select=${sel}`);
+    const me = rows && rows[0];
+    if (!me || !me.is_demo) return buildActor(me);
+    // Presentation logins (owner 2026-12-03): a demo login listed in
+    // dory_settings.demo_profile_ids may use Dory; every other demo login
+    // (the App Review account) still may not. When the presenting demo ADMIN
+    // is "viewing as" another listed login, Dory answers AS that login, so
+    // the Owner view is held to the owner's locations like everything else on
+    // screen. Nobody else can ask as someone else: the header is ignored
+    // unless both sides are listed demo logins and the caller is the admin.
+    let allowed = new Set();
+    try {
+      const s = await sbGet('dory_settings?select=demo_profile_ids&limit=1');
+      allowed = new Set(((s && s[0] && s[0].demo_profile_ids) || []).map(String));
+    } catch (_) { /* column not there yet: demo logins stay off */ }
+    if (!allowed.has(String(me.id))) return null;
+    const as = String(req.headers['x-dory-view-as'] || '');
+    if (as && as !== String(me.id) && me.role === 'admin' && isUuid(as) && allowed.has(as)) {
+      const t = await sbGet(`profiles?id=eq.${enc(as)}&is_demo=is.true&select=${sel}`);
+      if (t && t[0]) return buildActor(t[0], { demoAllowed: true });
+    }
+    return buildActor(me, { demoAllowed: true });
   }
   async function loadSettings() {
     const rows = await sbGet('dory_settings?select=*&limit=1');
@@ -155,12 +187,19 @@ module.exports = function mountDory(app, deps) {
   const fail = (res, err, what) => { console.error(`[dory] ${what}:`, err.message); res.status(500).json({ error: 'Something went wrong. Try again.' }); };
 
   // ── Ask ────────────────────────────────────────────────────────────────────
+  // What the question in flight is doing, for the "Looking that up" line. Mine only.
+  app.get('/dory/progress', withActor(), (req, res) => {
+    res.json(progress.get(req.actor.id) || { current: null, done: [] });
+  });
+
   app.post('/dory/messages', withActor(), async (req, res) => {
     const actor = req.actor;
     const text = String((req.body && req.body.text) || '').trim().slice(0, MAX_QUESTION_CHARS);
     if (!text) return res.status(400).json({ error: 'Type a question first.' });
     if (busy.has(actor.id)) return res.status(429).json({ error: 'Dory is still answering your last question.' });
     busy.add(actor.id);
+    progress.start(actor.id);
+    const onStep = (t) => progress.step(actor.id, t);
     try {
       const bounds = denverBounds();
       const [settings, usage] = await Promise.all([loadSettings(), usageFor(actor.id, bounds)]);
@@ -206,20 +245,27 @@ module.exports = function mountDory(app, deps) {
 
       const fastSpec = settings.model_fast || process.env.DORY_MODEL_FAST || DEFAULT_FAST;
       const strongSpec = settings.model_strong || process.env.DORY_MODEL_STRONG || DEFAULT_STRONG;
-      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), netsuite: process.env.NETSUITE_ENC_KEY ? netsuiteQuery : null, today: bounds.today };
+      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), netsuite: process.env.NETSUITE_ENC_KEY ? netsuiteQuery : null, jnNotes: jnGet ? jnNotes : null, deepAllowed: settings.heavy_roles.includes(actor.role), today: bounds.today };
+      // One deep analysis per question: checked when Dory first reaches for a deep tool.
+      const deepGate = async () => { const g = checkBudget(settings, actor.role, usage, { heavy: true }); return { ok: g.allowed, message: g.message }; };
+      const strongForDeep = strongSpec !== fastSpec ? modelFor(strongSpec) : null;
       let spec = fastSpec, tier = 'fast', out;
       const fast = modelFor(fastSpec);
       if (!fast) return res.status(503).json({ error: 'Dory is not set up yet: the model key is missing on the server.' });
       try {
-        out = await answer({ model: fast, system, systemPrefixChars: prefixChars, history, ctx });
+        out = await answer({ model: fast, strongModel: strongForDeep, deepGate, system, systemPrefixChars: prefixChars, history, ctx, onStep });
       } catch (err) {
         // The cheap model failed outright: one retry on the strong one, unless the budget is spent.
         const strong = gate.tier === 'normal' && strongSpec !== fastSpec ? modelFor(strongSpec) : null;
         if (!strong) throw err;
         console.warn('[dory] fast model failed, retrying on strong:', err.message);
         spec = strongSpec; tier = 'strong';
-        out = await answer({ model: strong, system, systemPrefixChars: prefixChars, history, ctx });
+        ctx.gaps = [];
+        out = await answer({ model: strong, deepGate, system, systemPrefixChars: prefixChars, history, ctx, onStep });
+        out.usageBy = { fast: { input: 0, cached: 0, cacheWrite: 0, output: 0 }, strong: out.usage };
       }
+      // A deep analysis ran its later rounds on the strong model.
+      if (out.deep && strongForDeep && tier === 'fast') { spec = strongSpec; tier = 'deep'; }
 
       // Persist the turn in the neutral shape. Tool rows keep the model's replay
       // intact; the last assistant row is what the person sees.
@@ -234,12 +280,12 @@ module.exports = function mountDory(app, deps) {
         });
         if (isFinal) finalRow = row;
       }
-      const model = spec.split(':').slice(1).join(':');
-      const cost = costUsd(model, out.usage);
+      const modelName = (s) => s.split(':').slice(1).join(':');
+      const cost = costUsd(modelName(fastSpec), out.usageBy.fast) + costUsd(modelName(strongSpec), out.usageBy.strong);
       await sbInsert('dory_usage', {
         user_id: actor.id, thread_id: threadId, message_id: finalRow && finalRow.id, model: spec, tier,
         input_tokens: out.usage.input + out.usage.cacheWrite, cached_tokens: out.usage.cached, output_tokens: out.usage.output,
-        cost_usd: cost, heavy: false, tool_calls: out.toolCalls, denied: out.denied, prompt_version: PROMPT_VERSION,
+        cost_usd: cost, heavy: !!out.deep, tool_calls: out.toolCalls, denied: out.denied, prompt_version: PROMPT_VERSION,
         question: text.slice(0, 300), gap: out.gap || null, failed: out.failed || 0,
       }).catch(err => console.error('[dory] usage insert', err.message));
       sbPatch('dory_threads', `id=eq.${threadId}`, { updated_at: new Date().toISOString() }).catch(() => {});
@@ -255,6 +301,7 @@ module.exports = function mountDory(app, deps) {
       fail(res, err, 'ask');
     } finally {
       busy.delete(actor.id);
+      progress.end(actor.id);
     }
   });
 
@@ -285,6 +332,7 @@ module.exports = function mountDory(app, deps) {
       const p = (prefs && prefs[0]) || {};
       res.json({
         enabled: settings.enabled, remaining_today: gate.remainingToday, blocked: gate.allowed ? null : gate.message,
+        deep_remaining_today: settings.heavy_roles.includes(req.actor.role) ? Math.max(0, settings.heavy_daily_quota - usage.heavyToday) : 0,
         notice_seen: !!p.notice_seen_at, learning_enabled: p.learning_enabled !== false, can_manage: can(req.actor, 'manage_dory'),
       });
     } catch (err) { fail(res, err, 'me'); }
@@ -486,6 +534,13 @@ module.exports = function mountDory(app, deps) {
         lookups: (rows || []).filter(m => m.role === 'tool').map(m => m.tool_name),
       });
     } catch (err) { fail(res, err, 'admin thread'); }
+  });
+
+  // Speaking and listening (dory/voice.js).
+  require('./voice')(app, {
+    withActor, loadSettings, usageFor, denverBounds, modelFor, sbGet, sbInsert, sbPatch, fail,
+    makeRateLimiter: require('../homeowner').makeRateLimiter,
+    fastSpec: (settings) => settings.model_fast || process.env.DORY_MODEL_FAST || DEFAULT_FAST,
   });
 };
 
