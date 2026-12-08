@@ -7472,6 +7472,13 @@ require('./wyh')(app, {
   RECORDING_SECRET: (process.env.WYH_RECORDING_SECRET || JN_WEBHOOK_TOKEN || '').trim(),
 });
 
+// Visit change requests: another owner asks, the scheduler answers; pushes both
+// ways with an email fallback (visitChangeRequests.js).
+require('./visitChangeRequests')(app, {
+  requireAuth, sbGet, sbPatch, push: pushSender, sendEmail, escapeHtml, UUID_RE, WEB_APP_URL,
+  SUPABASE_URL, SUPABASE_SERVICE_KEY,
+});
+
 // ── Two-way texting through CallRail (see sms.js) ───────────────────────────
 // Inbound webhook, replies / new conversations from the app, per-thread sync,
 // backfill + 15-minute reconcile, Expo push, and a secondary contact on an
