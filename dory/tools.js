@@ -184,7 +184,7 @@ const TOOLS = [
   {
     name: 'get_job',
     perm: 'view_jobs',
-    description: 'One job\'s details: customer, address, status, dates, loss info, sales rep, when it was last monitored and its open visits. Needs a job id from find_jobs.',
+    description: 'One job\'s details: customer, address, status, dates, loss info, sales rep, when it was last monitored and its open tasks (scheduled visits; say "tasks" to staff). Needs a job id from find_jobs.',
     parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false },
     async run(ctx, { job_id }) {
       if (!isUuid(job_id)) throw bad('job_id must come from find_jobs.');
@@ -209,7 +209,7 @@ const TOOLS = [
   {
     name: 'list_visits',
     perm: ['manage_schedule', 'view_my_day'],
-    description: 'Scheduled visits (inspection, monitor, demo, closeout, …) in a date range, with arrival window and assigned techs. People without the Schedule permission only get their own visits. Use it for "what is on Thursday", "my day", and to see which windows are taken before suggesting a free one.',
+    description: 'Scheduled visits (inspection, monitor, demo, closeout, …) in a date range, with arrival window and assigned techs. People without the Schedule permission only get their own visits. Use it for "what is on Thursday", "my day", and to see which windows are taken before suggesting a free one. Staff call these TASKS: say "task" / "tasks" in answers, never "visit".',
     parameters: {
       type: 'object',
       properties: {

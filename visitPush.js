@@ -88,8 +88,8 @@ function windowLabel(start, end) {
 
 const TYPE_NAMES = { inspection: 'Inspection', monitor: 'Monitor', demo: 'Demo', closeout: 'Closeout', testing: 'Testing' };
 function typeName(v) {
-  if (v.task_type === 'other') return (v.task_label && String(v.task_label).trim()) || 'Visit';
-  return TYPE_NAMES[v.task_type] || 'Visit';
+  if (v.task_type === 'other') return (v.task_label && String(v.task_label).trim()) || 'Task';
+  return TYPE_NAMES[v.task_type] || 'Task';
 }
 function jobName(v) {
   const j = v.jobs || {};
@@ -101,7 +101,7 @@ function visitLine(v, when) {
   return [typeName(v), jobName(v), dayLabel(when.date), windowLabel(when.start, when.end)].filter(Boolean).join(' · ');
 }
 
-const TITLES = { assigned: 'New visit assigned', removed: 'Taken off a visit', cancelled: 'Visit cancelled' };
+const TITLES = { assigned: 'New task assigned', removed: 'Taken off a task', cancelled: 'Task cancelled' };
 const WORDS = { assigned: 'assigned', removed: 'reassigned to someone else', cancelled: 'cancelled' };
 
 /** One queued item per (person, visit): what the push says and where a tap goes. */
@@ -130,7 +130,7 @@ function composePush(items) {
     .filter(Boolean);
   const days = [...new Set(list.map((i) => i.date).filter(Boolean))].sort();
   const dayPart = days.length === 1 ? dayLabel(days[0]) : days.length ? `${dayLabel(days[0])} – ${dayLabel(days[days.length - 1])}` : '';
-  return { title: 'Schedule updated', body: [`${list.length} visits: ${parts.join(', ')}`, dayPart].filter(Boolean).join(' · '), data };
+  return { title: 'Schedule updated', body: [`${list.length} tasks: ${parts.join(', ')}`, dayPart].filter(Boolean).join(' · '), data };
 }
 
 /**

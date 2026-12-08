@@ -29,7 +29,7 @@ const CR = require('./vendor/contents/contentsReport');
 const { storageInfoLine } = require('./vendor/contents/contents');
 
 const KIND_LABEL = { initial_walk: 'Initial Walk', pack_out: 'Pack Out', pack_back: 'Pack Back' };
-const MIGRATION_HINT = 'Contents visit reports are not set up in the database yet (run DryOps supabase/add_contents_visits.sql).';
+const MIGRATION_HINT = 'Contents task reports are not set up in the database yet (run DryOps supabase/add_contents_visits.sql).';
 const MANAGER_ROLES = new Set(['admin', 'owner', 'expansion_manager']);
 // JobNimbus has a "Storage unit info" custom field on Contents jobs; its key
 // differs per account, so it is set by env (e.g. cf_string_21). Unset = the
@@ -151,10 +151,10 @@ module.exports = function mountContentsVisits(app, deps) {
 
   async function submitContentsReport({ visitId, report: raw, actor, source }) {
     const visit = await loadVisit(visitId, 'id,jn_id,job_id,task_type,status,scheduled_date,location_id,assigned_to_ids');
-    if (!visit) return { status: 404, body: { error: 'Visit not found' } };
+    if (!visit) return { status: 404, body: { error: 'Task not found' } };
     const kind = visit.task_type;
-    if (!CR.CONTENTS_REPORT_KINDS.includes(kind)) return { status: 409, body: { error: 'This visit has no contents report', code: 'KIND_MISMATCH' } };
-    if (visit.status === 'cancelled') return { status: 409, body: { error: 'This visit was cancelled' } };
+    if (!CR.CONTENTS_REPORT_KINDS.includes(kind)) return { status: 409, body: { error: 'This task has no contents report', code: 'KIND_MISMATCH' } };
+    if (visit.status === 'cancelled') return { status: 409, body: { error: 'This task was cancelled' } };
     const missing = CR.contentsReportMissing(kind, raw);
     if (missing.length) return { status: 400, body: { error: `Still needed: ${missing.join(', ')}`, code: 'INVALID_REPORT', missing } };
     const report = CR.normalizeContentsReport(kind, raw);
@@ -184,7 +184,7 @@ module.exports = function mountContentsVisits(app, deps) {
     } else warnings.push('NO_JOB');
 
     // The JobNimbus note: "<Kind> complete — <who>" then the report, like every other visit.
-    let jn = { ok: false, error: 'Visit has no JobNimbus job id' };
+    let jn = { ok: false, error: 'Task has no JobNimbus job id' };
     if (visit.jn_id) {
       jn = await jnAddNote(visit.jn_id, `${KIND_LABEL[kind]} complete — ${actor.name}\n\n${summary}`, await visitNoteContext(visit, actor.id)).catch((e) => ({ ok: false, error: e.message }));
     }
@@ -213,7 +213,7 @@ module.exports = function mountContentsVisits(app, deps) {
       const actor = await appActor(req);
       if (!actor) return res.status(403).json({ error: 'Profile not found' });
       const visit = await loadVisit(String(req.params.id), 'id,assigned_to_ids');
-      if (!visit) return res.status(404).json({ error: 'Visit not found' });
+      if (!visit) return res.status(404).json({ error: 'Task not found' });
       if (!MANAGER_ROLES.has(actor.role) && !isAssigned(visit, actor.id)) return res.status(403).json({ error: 'Not allowed' });
       const out = await submitContentsReport({ visitId: String(req.params.id), report: req.body && req.body.report, actor: { id: actor.id, name: actor.name }, source: 'app' });
       res.status(out.status).json(out.body);

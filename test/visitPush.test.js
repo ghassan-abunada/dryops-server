@@ -60,7 +60,7 @@ test('one visit: its own title, line and a tap to that day', () => {
   const v = visit();
   const [e] = diffVisitPush(null, snapshot(v), { now: NOW });
   assert.deepStrictEqual(composePush([buildItem(e, v)]), {
-    title: 'New visit assigned',
+    title: 'New task assigned',
     body: 'Monitor · Smith Residence · Tue, Nov 17 · 8–10 AM',
     data: { kind: 'visit', url: '/schedule?date=2026-11-17', visit_id: 'v1' },
   });
@@ -96,7 +96,7 @@ test('a published run is one push per person; a second sync of the same row send
   assert.strictEqual(h.sent.length, 1);
   assert.strictEqual(h.sent[0].to, 'a');
   assert.strictEqual(h.sent[0].title, 'Schedule updated');
-  assert.strictEqual(h.sent[0].body, '3 visits: 3 assigned · Tue, Nov 17');
+  assert.strictEqual(h.sent[0].body, '3 tasks: 3 assigned · Tue, Nov 17');
   assert.deepStrictEqual(h.patches, ['v1', 'v2', 'v3']);
 });
 
@@ -113,7 +113,7 @@ test('reassign end to end: actor skipped, snapshot stored', async () => {
   const r = await h.vp.onVisitSynced(visit({ assigned_to_ids: ['a', 'c'] }), { actorId: 'c' });
   await h.vp.flush();
   assert.strictEqual(r.events, 1);
-  assert.deepStrictEqual(h.sent.map((m) => [m.to, m.title]), [['b', 'Taken off a visit']]);
+  assert.deepStrictEqual(h.sent.map((m) => [m.to, m.title]), [['b', 'Taken off a task']]);
   assert.deepStrictEqual(h.rows.v1.ids, ['a', 'c']);
 });
 
