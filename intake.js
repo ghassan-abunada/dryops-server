@@ -427,11 +427,11 @@ module.exports = function mountIntake(app, deps) {
     if (body.visit) {
       const vs = body.visit;
       if (!VISIT_KINDS.includes(vs.task_type)) return bad('visit.task_type', 'visit.task_type must be inspection or testing');
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(vs.date || ''))) return bad('visit.date', 'Visit date must be YYYY-MM-DD');
-      if (!UUID_RE.test(String(vs.assigned_to_profile_id || ''))) return bad('visit.assigned_to_profile_id', 'Pick who runs the visit');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(vs.date || ''))) return bad('visit.date', 'Task date must be YYYY-MM-DD');
+      if (!UUID_RE.test(String(vs.assigned_to_profile_id || ''))) return bad('visit.assigned_to_profile_id', 'Pick who runs the task');
       const s = vs.slot;
       if (s && !(Number.isInteger(s.start_min) && Number.isInteger(s.end_min) && s.end_min > s.start_min)) return bad('visit.slot', 'Invalid arrival window');
-      if (vs.task_type === 'testing' && !isTestingRecordType(body.record_type)) return bad('visit.task_type', 'Testing visits belong to Testing jobs');
+      if (vs.task_type === 'testing' && !isTestingRecordType(body.record_type)) return bad('visit.task_type', 'Testing tasks belong to Testing jobs');
     }
     if (d.date_loss && !/^\d{4}-\d{2}-\d{2}$/.test(String(d.date_loss))) return bad('details.date_loss', 'Date of loss must be YYYY-MM-DD');
     if (body.inspection) {
@@ -837,7 +837,7 @@ module.exports = function mountIntake(app, deps) {
     if (!loc) {
       const rows = await sbGet(`inspections?id=eq.${enc(visitId)}&select=id,jn_id,scheduled_date,scheduled_time,slot_start_min,slot_end_min,assigned_to_ids,location_id,jobs(jn_id,jn_location_id)`);
       const v = rows && rows[0];
-      if (!v) return { ok: false, error: 'Visit not found' };
+      if (!v) return { ok: false, error: 'Task not found' };
       loc = await loadLocation(v.location_id || (v.jobs && v.jobs.location_id));
       jobJnId = v.jn_id || (v.jobs && v.jobs.jn_id);
       jnLocId = REDIRECT_LOCATION || (loc && loc.jn_location_id) || (v.jobs && v.jobs.jn_location_id);
@@ -916,7 +916,7 @@ module.exports = function mountIntake(app, deps) {
     if (d.areas_affected) lines.push({ label: 'Areas', value: clean(d.areas_affected, 200) });
     if (d.notes) lines.push({ label: 'Notes', value: clean(d.notes, 600) });
     lines.push('');
-    const visitWord = testing ? 'Testing visit' : 'Inspection';
+    const visitWord = testing ? 'Testing task' : 'Inspection';
     if (result.visit && result.visit.id) lines.push({ label: visitWord, value: `${fmtLongDate(result.visit.date)} · ${result.visit.window}${rep ? ` — ${rep.full_name}` : ''}`, prefix: '📅 ' });
     else lines.push({ label: visitWord, value: testing ? 'Not scheduled · on the testing routes list' : `Not scheduled${rep ? ` · Rep: ${rep.full_name}` : ''}`, prefix: '📅 ' });
     lines.push('');

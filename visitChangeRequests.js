@@ -25,7 +25,7 @@ function clip(s, n) {
 /** The scheduler's push: who asks what, the change lines and the reason. */
 function requestMessage(r, ctx) {
   const who = first(ctx.requesterName) || 'Someone';
-  const what = ctx.jobName || 'a visit';
+  const what = ctx.jobName || 'a task';
   const lines = String(r.summary || '').split('\n').filter(Boolean);
   return {
     title: `${who} asks to ${kindVerb(r.kind)} ${what}`,
@@ -38,10 +38,10 @@ function requestMessage(r, ctx) {
 function decisionMessage(r, ctx) {
   const who = first(ctx.deciderName) || 'They';
   const verb = r.status === 'accepted' ? 'accepted' : 'denied';
-  const what = ctx.jobName || 'the visit';
+  const what = ctx.jobName || 'the task';
   const lines = String(r.summary || '').split('\n').filter(Boolean);
   const body = [
-    r.status === 'accepted' ? (r.kind === 'cancel' ? 'The visit is cancelled.' : 'The visit is updated.') : 'The visit stays as it was.',
+    r.status === 'accepted' ? (r.kind === 'cancel' ? 'The task is cancelled.' : 'The task is updated.') : 'The task stays as it was.',
     ...lines.slice(0, 2),
     r.decision_note ? `${who}: “${clip(r.decision_note, 160)}”` : '',
   ].filter(Boolean).join('\n');

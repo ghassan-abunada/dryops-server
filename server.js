@@ -4125,7 +4125,7 @@ const JN_NOTES_REDIRECT_JOB = (process.env.JN_NOTES_REDIRECT_JOB || '').trim();
 // so JobNimbus still notifies the people without burying the note text.
 async function jnAddNote(jnJobId, text, opts = {}) {
   const target = JN_NOTES_REDIRECT_JOB || jnJobId;
-  if (!target) return { ok: false, error: 'Visit has no JobNimbus job id' };
+  if (!target) return { ok: false, error: 'No JobNimbus job id' };
   const tags = [];
   for (const t of [opts.tag, ...(Array.isArray(opts.mentions) ? opts.mentions : [])]) {
     const s = String(t || '').trim();
@@ -4637,9 +4637,9 @@ async function saveVisitReport({ visitId, kind, report: raw, actor, source }) {
   const spec = REPORT_KINDS[kind];
   if (!spec) return { status: 400, body: { error: `Unknown report kind: ${kind}`, code: 'KIND_UNKNOWN' } };
   const visit = await loadVisit(visitId, 'id,jn_id,job_id,task_type,status,scheduled_date,location_id');
-  if (!visit) return { status: 404, body: { error: 'Visit not found' } };
-  if (visit.task_type !== kind) return { status: 409, body: { error: `This is a ${VISIT_TYPE_LABEL[visit.task_type] || 'different'} visit, not a ${kind}`, code: 'KIND_MISMATCH' } };
-  if (visit.status === 'cancelled') return { status: 409, body: { error: 'This visit was cancelled' } };
+  if (!visit) return { status: 404, body: { error: 'Task not found' } };
+  if (visit.task_type !== kind) return { status: 409, body: { error: `This is a ${VISIT_TYPE_LABEL[visit.task_type] || 'different'} task, not a ${kind}`, code: 'KIND_MISMATCH' } };
+  if (visit.status === 'cancelled') return { status: 409, body: { error: 'This task was cancelled' } };
   const v = spec.validate(raw);
   if (!v.ok) return { status: 400, body: { error: 'Report is incomplete or malformed', code: 'INVALID_REPORT', errors: v.errors } };
   const now = new Date().toISOString();
@@ -4698,7 +4698,7 @@ app.post('/visits/:id/demo-report', requireAuth, async (req, res) => {
     const actor = await appActor(req);
     if (!actor) return res.status(403).json({ error: 'Profile not found' });
     const visit = await loadVisit(String(req.params.id), 'id,assigned_to_ids');
-    if (!visit) return res.status(404).json({ error: 'Visit not found' });
+    if (!visit) return res.status(404).json({ error: 'Task not found' });
     if (!['admin', 'owner'].includes(actor.role) && !isAssigned(visit, actor.id)) return res.status(403).json({ error: 'Not allowed' });
     const out = await saveDemoReport({ visitId: String(req.params.id), report: req.body && req.body.report, actor: { id: actor.id, name: actor.name }, source: 'app' });
     res.status(out.status).json(out.body);
@@ -4725,7 +4725,7 @@ app.post('/visits/:id/report', requireAuth, async (req, res) => {
     const actor = await appActor(req);
     if (!actor) return res.status(403).json({ error: 'Profile not found' });
     const visit = await loadVisit(String(req.params.id), 'id,assigned_to_ids');
-    if (!visit) return res.status(404).json({ error: 'Visit not found' });
+    if (!visit) return res.status(404).json({ error: 'Task not found' });
     if (!['admin', 'owner'].includes(actor.role) && !isAssigned(visit, actor.id)) return res.status(403).json({ error: 'Not allowed' });
     const out = await saveVisitReport({ visitId: String(req.params.id), kind: String((req.body && req.body.kind) || ''), report: req.body && req.body.report, actor: { id: actor.id, name: actor.name }, source: 'app' });
     res.status(out.status).json(out.body);
@@ -4744,7 +4744,7 @@ app.post('/tech/visits/:id/report-draft', async (req, res) => {
     const tech = await techGuard(req, res);
     if (!tech) return;
     const visit = await loadVisit(String(req.params.id), COLLAB_VISIT_COLS);
-    if (!visit) return res.status(404).json({ error: 'Visit not found' });
+    if (!visit) return res.status(404).json({ error: 'Task not found' });
     const out = await reportCollab.sync({ visit, actor: { id: tech.profileId, name: tech.name }, body: req.body });
     res.status(out.status).json(out.body);
   } catch (err) {
@@ -4757,7 +4757,7 @@ app.post('/visits/:id/report-draft', requireAuth, async (req, res) => {
     const actor = await appActor(req);
     if (!actor) return res.status(403).json({ error: 'Profile not found' });
     const visit = await loadVisit(String(req.params.id), COLLAB_VISIT_COLS);
-    if (!visit) return res.status(404).json({ error: 'Visit not found' });
+    if (!visit) return res.status(404).json({ error: 'Task not found' });
     if (!['admin', 'owner'].includes(actor.role) && !isAssigned(visit, actor.id)) return res.status(403).json({ error: 'Not allowed' });
     const out = await reportCollab.sync({ visit, actor: { id: actor.id, name: actor.name }, body: req.body });
     res.status(out.status).json(out.body);
@@ -4787,15 +4787,15 @@ async function joinableVisits(profileId, date) {
 }
 async function joinVisit(visitId, profileId) {
   const visit = await loadVisit(visitId, 'id,status,assigned_to_ids');
-  if (!visit) return { status: 404, body: { error: 'Visit not found' } };
-  if (!['scheduled', 'in_progress'].includes(visit.status)) return { status: 409, body: { error: 'This visit is already closed.' } };
+  if (!visit) return { status: 404, body: { error: 'Task not found' } };
+  if (!['scheduled', 'in_progress'].includes(visit.status)) return { status: 409, body: { error: 'This task is already closed.' } };
   if (isAssigned(visit, profileId)) return { status: 200, body: { ok: true, already: true } };
   try {
     await sbPatch('inspections', `id=eq.${encodeURIComponent(visitId)}`, { assigned_to_ids: [...(visit.assigned_to_ids || []), profileId], jn_task_dirty: true });
   } catch (e) {
     // The schedule's double-booking guard (VS001) still applies to a join.
     const m = /Already booked[^"\\]*/.exec(String(e.message || ''));
-    return { status: 409, body: { error: m ? `${m[0].trim()} — ask dispatch to move that visit, then join.` : 'Could not join this visit.', code: m ? 'BOOKED' : undefined } };
+    return { status: 409, body: { error: m ? `${m[0].trim()} — ask dispatch to move that task, then join.` : 'Could not join this task.', code: m ? 'BOOKED' : undefined } };
   }
   syncVisitJnTask(visitId, { actorId: profileId }).catch(() => {});
   return { status: 200, body: { ok: true } };
@@ -4807,7 +4807,7 @@ app.post('/tech/joinable', async (req, res) => {
     if (!tech) return res.status(401).json({ error: 'This link is no longer active. Ask dispatch for a new one.' });
     if (!techRateOk(token)) return res.status(429).json({ error: 'Too many requests — try again in a minute.' });
     res.json({ ok: true, visits: await joinableVisits(tech.profileId, req.body.date) });
-  } catch (err) { console.error('[tech joinable error]', err.message); res.status(502).json({ error: 'Could not load visits.' }); }
+  } catch (err) { console.error('[tech joinable error]', err.message); res.status(502).json({ error: 'Could not load tasks.' }); }
 });
 app.post('/tech/visits/:id/join', async (req, res) => {
   try {
@@ -4913,7 +4913,7 @@ app.post('/jobs/:id/visits/adhoc', requireAuth, async (req, res) => {
     let made = await sbInsert('inspections', row);
     if (!made) { const again = await sbGet(mine).catch(() => null); made = (again && again[0]) || null; }
     const id = made && made.id;
-    if (!id) return res.status(502).json({ error: 'Could not create the visit' });
+    if (!id) return res.status(502).json({ error: 'Could not create the task' });
     const full = await sbGet(`inspections?id=eq.${encodeURIComponent(id)}&select=*,jobs(id,name,client_name,address,status,lat,lng,location_id)`);
     syncVisitJnTask(id).catch(() => {});
     res.json({ ok: true, visit: (full && full[0]) || made });
@@ -4948,8 +4948,8 @@ async function visitNoteContext(visit, actorId) {
 // Shared by the token route and the signed-in route.
 async function completeVisit({ visitId, pct, note, actor, source }) {
   const visit = await loadVisit(visitId, `id,jn_id,job_id,task_type,test_types,status,assigned_to_ids,completion_pct,location_id,${REPORT_COLUMNS.join(',')}`);
-  if (!visit) return { status: 404, body: { error: 'Visit not found' } };
-  if (visit.status === 'cancelled') return { status: 409, body: { error: 'This visit was cancelled' } };
+  if (!visit) return { status: 404, body: { error: 'Task not found' } };
+  if (visit.status === 'cancelled') return { status: 409, body: { error: 'This task was cancelled' } };
   let p = Number(pct);
   if (visit.task_type !== 'demo') p = 100;
   if (![25, 50, 75, 100].includes(p)) return { status: 400, body: { error: 'pct must be 25, 50, 75 or 100' } };
@@ -5009,7 +5009,7 @@ async function completeVisit({ visitId, pct, note, actor, source }) {
 // Re-post the JN note for the latest failed update.
 async function retryVisitJn(visitId) {
   const visit = await loadVisit(visitId, `id,jn_id,job_id,task_type,test_types,status,location_id,${REPORT_COLUMNS.join(',')}`);
-  if (!visit) return { status: 404, body: { error: 'Visit not found' } };
+  if (!visit) return { status: 404, body: { error: 'Task not found' } };
   if (isJoblessVisit(visit)) {
     await sbPatch('inspections', `id=eq.${encodeURIComponent(visitId)}`, { jn_note_error: null }).catch(() => {});
     return { status: 200, body: { ok: true, jn: { ok: true, skipped: 'no-job' } } };
@@ -5036,8 +5036,8 @@ async function techGuard(req, res) {
   if (!tech) { res.status(401).json({ error: 'This link is no longer active. Ask dispatch for a new one.' }); return null; }
   if (!techRateOk(token)) { res.status(429).json({ error: 'Too many requests — try again in a minute.' }); return null; }
   const visit = await loadVisit(String(req.params.id), 'id,assigned_to_ids');
-  if (!visit) { res.status(404).json({ error: 'Visit not found' }); return null; }
-  if (!isAssigned(visit, tech.profileId)) { res.status(403).json({ error: 'You are not assigned to this visit.' }); return null; }
+  if (!visit) { res.status(404).json({ error: 'Task not found' }); return null; }
+  if (!isAssigned(visit, tech.profileId)) { res.status(403).json({ error: 'You are not assigned to this task.' }); return null; }
   sbPatch('tech_links', `profile_id=eq.${tech.profileId}`, { last_seen_at: new Date().toISOString() }).catch(() => {});
   return tech;
 }
@@ -5081,9 +5081,9 @@ app.post('/visits/:id/complete', requireAuth, async (req, res) => {
     const actor = await appActor(req);
     if (!actor) return res.status(403).json({ error: 'Profile not found' });
     const visit = await loadVisit(String(req.params.id), 'id,assigned_to_ids');
-    if (!visit) return res.status(404).json({ error: 'Visit not found' });
+    if (!visit) return res.status(404).json({ error: 'Task not found' });
     if (!['admin', 'owner'].includes(actor.role) && !isAssigned(visit, actor.id)) {
-      return res.status(403).json({ error: 'Not allowed to complete this visit' });
+      return res.status(403).json({ error: 'Not allowed to complete this task' });
     }
     const out = await completeVisit({
       visitId: String(req.params.id), pct: req.body.pct, note: req.body.note,
@@ -5100,7 +5100,7 @@ app.post('/visits/:id/retry-jn', requireAuth, async (req, res) => {
     const actor = await appActor(req);
     if (!actor) return res.status(403).json({ error: 'Profile not found' });
     const visit = await loadVisit(String(req.params.id), 'id,assigned_to_ids');
-    if (!visit) return res.status(404).json({ error: 'Visit not found' });
+    if (!visit) return res.status(404).json({ error: 'Task not found' });
     if (!['admin', 'owner'].includes(actor.role) && !isAssigned(visit, actor.id)) return res.status(403).json({ error: 'Not allowed' });
     const out = await retryVisitJn(String(req.params.id));
     res.status(out.status).json(out.body);
@@ -5332,7 +5332,7 @@ async function syncVisitJnTask(visitId, { force = false, actorId = null } = {}) 
   try {
     const rows = await sbGet(`inspections?id=eq.${encodeURIComponent(id)}&select=${VISIT_TASK_SELECT}`);
     const v = rows && rows[0];
-    if (!v) return { ok: false, error: 'Visit not found' };
+    if (!v) return { ok: false, error: 'Task not found' };
     await withTaskLabel(v);
     if (!v.jn_task_dirty && !force) return { ok: true, skipped: 'clean', id: v.jn_task_id };
     // Tell the people put on / taken off / cancelled (visitPush.js). Before the
@@ -5361,8 +5361,8 @@ async function syncVisitJnTask(visitId, { force = false, actorId = null } = {}) 
       return { ok: true, skipped: 'no-job' };
     }
     if (!v.jn_id) {
-      await sbPatch('inspections', `id=eq.${encodeURIComponent(id)}`, { jn_task_error: 'Visit has no JobNimbus job id', jn_task_attempts: (v.jn_task_attempts || 0) + 1 }).catch(() => {});
-      return { ok: false, error: 'Visit has no JobNimbus job id' };
+      await sbPatch('inspections', `id=eq.${encodeURIComponent(id)}`, { jn_task_error: 'Task has no JobNimbus job id', jn_task_attempts: (v.jn_task_attempts || 0) + 1 }).catch(() => {});
+      return { ok: false, error: 'Task has no JobNimbus job id' };
     }
 
     const techIds = (v.assigned_to_ids || []).map(String);
@@ -5465,7 +5465,7 @@ async function visitSyncGuard(req, res) {
   const actor = await appActor(req);
   if (!actor) { res.status(403).json({ error: 'Profile not found' }); return null; }
   const visit = await loadVisit(String(req.params.id), 'id,assigned_to_ids');
-  if (!visit) { res.status(404).json({ error: 'Visit not found' }); return null; }
+  if (!visit) { res.status(404).json({ error: 'Task not found' }); return null; }
   if (!['admin', 'owner'].includes(actor.role) && !isAssigned(visit, actor.id)) { res.status(403).json({ error: 'Not allowed' }); return null; }
   return actor;
 }

@@ -29,15 +29,15 @@ test('requestMessage: who, what, the change and the reason; opens the request', 
   assert.strictEqual(m.title, 'Jane asks to change Smith Residence');
   assert.strictEqual(m.body, 'When: Wed 12/9 8am–10am → Thu 12/10 10am–12pm\nWho: Ali → Kim\nReason: Homeowner can only do Thursday');
   assert.deepStrictEqual(m.data, { kind: 'visit_change_request', url: '/schedule?request=r1', request_id: 'r1' });
-  assert.strictEqual(requestMessage({ ...base, kind: 'cancel' }, { requesterName: 'Jane', jobName: '' }).title, 'Jane asks to cancel a visit');
+  assert.strictEqual(requestMessage({ ...base, kind: 'cancel' }, { requesterName: 'Jane', jobName: '' }).title, 'Jane asks to cancel a task');
 });
 
 test('decisionMessage: accepted or denied, with the note', () => {
   const ok = decisionMessage({ ...base, status: 'accepted', decided_by: 'gus' }, { deciderName: 'Gus A', jobName: 'Smith Residence' });
   assert.strictEqual(ok.title, 'Gus accepted your request for Smith Residence');
-  assert.match(ok.body, /^The visit is updated\./);
+  assert.match(ok.body, /^The task is updated\./);
   const no = decisionMessage({ ...base, status: 'denied', decided_by: 'gus', decision_note: 'Kim is off Thursday' }, { deciderName: 'Gus', jobName: 'Smith Residence' });
   assert.strictEqual(no.title, 'Gus denied your request for Smith Residence');
-  assert.match(no.body, /The visit stays as it was\./);
+  assert.match(no.body, /The task stays as it was\./);
   assert.match(no.body, /Gus: “Kim is off Thursday”$/);
 });
