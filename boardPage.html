@@ -1,0 +1,931 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>DryOps Board</title>
+<style>
+  body { margin: 0; }
+  [hidden] { display: none !important; }
+  img { max-width: 100%; }
+  /* Layout: one fixed 1920x1080 TV stage, scaled to fit; two screens (stats matrix, technician grid) share a header and an attention strip. */
+  :root {
+    color-scheme: dark;
+    --ground: #000000;        /* DryOps dark theme (lib/theme.tsx DARK): true black page, iOS greys */
+    --raised: #1C1C1E;
+    --raised-2: #2C2C2E;
+    --hairline: #38383A;
+    --ink: #FFFFFF;
+    --ink-2: #C7C7CC;
+    --ink-3: #8E8E93;
+    --accent: #2A8FD3;        /* Ocean Blue, lifted for dark */
+    --accent-soft: #0F2A3F;
+    --red: #FF453A;
+    --amber: #FFB224;
+    --amber-soft: #3A2A08;
+    --green: #30D158;
+    --t-inspection: #3B82F6;
+    --t-monitor: #F97316;
+    --t-demo: #EF4444;
+    --t-closeout: #22C55E;
+    --t-other: #94A3B8;
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  html, body { height: 100%; }
+  body {
+    background: var(--ground); color: var(--ink); font-family: var(--font);
+    overflow: hidden;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  ::selection { background: var(--accent); color: #fff; }
+  #fit { position: relative; width: 100%; height: 100%; overflow: hidden; }
+  #stage {
+    position: absolute; left: 50%; top: 50%;
+    width: 1920px; height: 1080px; margin: -540px 0 0 -960px;
+    background: var(--ground); transform-origin: center center;
+    padding: 22px 30px; box-sizing: border-box;
+    display: flex; flex-direction: column; gap: 14px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Header: screen title left, pager and clock right */
+  .head { height: 72px; flex: none; display: flex; align-items: center; gap: 28px; }
+  .title { display: none; }   /* kept in the page for screen readers' sake only; the switcher names the screen */
+  .title h1 { margin: 0; font-size: 46px; font-weight: 800; letter-spacing: -0.8px; white-space: nowrap; }
+  .title p { margin: 0; font-size: 26px; font-weight: 700; color: var(--ink-3); white-space: nowrap; }
+  .pager { display: flex; align-items: center; gap: 4px; margin-right: auto; margin-left: -14px; }
+  .tab {
+    position: relative; font: 800 20px/1 var(--font); color: var(--ink-3);
+    background: none; border: 0; border-radius: 8px; padding: 12px 14px 14px; cursor: pointer;
+  }
+  .tab[aria-selected="true"] { color: var(--ink); }
+  .tab i { position: absolute; left: 14px; right: 14px; bottom: 4px; height: 4px; border-radius: 2px; background: var(--hairline); overflow: hidden; }
+  .tab i b { display: block; height: 100%; width: 100%; background: var(--accent); transform: scaleX(0); transform-origin: left center; will-change: transform; }
+  .tab[aria-selected="true"] i { background: var(--raised-2); }
+  .pause { background: none; border: 0; color: var(--ink-3); font: 800 20px/1 var(--font); padding: 10px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 8px; }
+  .pause svg { width: 18px; height: 18px; fill: currentColor; }
+  .pause[aria-pressed="true"] { color: var(--amber); }
+  .tab:focus-visible, .pause:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .clock { text-align: right; white-space: nowrap; padding-left: 28px; border-left: 1px solid var(--hairline); }
+  .clock b { display: block; font-size: 44px; font-weight: 800; letter-spacing: -0.8px; line-height: 1; }
+  .clock small { display: block; font-size: 20px; font-weight: 700; color: var(--ink-3); margin-top: 6px; }
+  .clock small.stale { color: var(--amber); }
+  .techs h3 small.open { color: var(--amber); }
+  .empty { height: 100%; display: flex; align-items: center; justify-content: center; font-size: 30px; font-weight: 800; color: var(--ink-3); }
+
+  /* Screens are stacked so the one leaving and the one arriving can overlap for a moment. */
+  .screens { flex: 1 1 auto; min-height: 0; position: relative; }
+  .screen { position: absolute; inset: 0; --dir: 1; z-index: 1; background: var(--ground); will-change: transform, opacity; }
+  #screen-map { background: none; }
+  .screen.parked { z-index: 0; opacity: 0.01; pointer-events: none; }
+  .screen.gone { display: none; }
+  .screen.in { z-index: 2; }
+  .screen.fwd { --dir: 1; }
+  .screen.back { --dir: -1; }
+  .screen.out { animation: leave 340ms cubic-bezier(0.4, 0, 0.7, 0.2) both; will-change: transform, opacity; }
+  .screen.in { animation: arrive 620ms cubic-bezier(0.16, 1, 0.3, 1) both; will-change: transform, opacity; }
+  @keyframes leave { to { opacity: 0; transform: translateX(calc(var(--dir) * -48px)); } }
+  @keyframes arrive { from { opacity: 0; transform: translateX(calc(var(--dir) * 72px)); } }
+  /* The map fills the whole screen, so it fades without sliding. */
+  #screen-map.out, .screen.plain.out { animation-name: fade-out; }
+  #screen-map.in, .screen.plain.in { animation-name: fade-in; animation-duration: 520ms; }
+  @keyframes fade-out { to { opacity: 0; } }
+  @keyframes fade-in { from { opacity: 0; } }
+  /* Parts of the arriving screen settle in one after another (delays are set per element). */
+  .screen.in .rise { animation: rise 560ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+  .screen.in .pop { animation: pop 520ms cubic-bezier(0.2, 1.25, 0.4, 1) both; }
+  .screen.in .fadein { animation: fade-in 500ms ease-out both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(18px); } }
+  @keyframes pop { from { opacity: 0; transform: scale(0.5); } }
+  /* One accent line sweeps under the header on every change of screen. */
+  .sweep { position: absolute; left: 30px; right: 30px; top: 101px; height: 3px; border-radius: 2px; background: var(--accent); opacity: 0; transform: scaleX(0); transform-origin: left center; pointer-events: none; z-index: 3; }
+  .sweep.back { transform-origin: right center; }
+  .sweep.run { animation: sweep 760ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+  @keyframes sweep { 0% { opacity: 0.95; transform: scaleX(0); } 55% { opacity: 0.95; transform: scaleX(1); } 100% { opacity: 0; transform: scaleX(1); } }
+  .tab { transition: color 300ms ease; }
+
+  /* Stats matrix */
+  .matrix { display: flex; flex-direction: column; height: 100%; }
+  .row { display: grid; grid-template-columns: 290px repeat(5, 1fr) 252px; align-items: center; flex: 1 1 0; min-height: 0; border-top: 1px solid var(--hairline); }
+  .row > * { padding: 0 20px; min-width: 0; }
+  .row .n { text-align: right; font-size: 32px; font-weight: 800; letter-spacing: -0.3px; white-space: nowrap; }
+  .row > .lbl { font-size: 23px; font-weight: 700; color: var(--ink-2); padding-left: 0; white-space: nowrap; }
+  .row > .all { background: var(--raised); align-self: stretch; display: flex; align-items: center; justify-content: flex-end; }
+  .row > .all .n { padding: 0; }
+  .row.cols { flex: 0 0 78px; border-top: 0; align-items: end; }
+  .row.cols > div { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; padding-bottom: 10px; }
+  .row.cols .logo { background: #fff; border-radius: 9px; padding: 6px 10px; display: flex; }
+  .row.cols .logo img { height: 40px; width: auto; max-width: 178px; object-fit: contain; display: block; }
+  .row.cols b { font-size: 22px; font-weight: 800; white-space: nowrap; }
+  .row.cols b span { color: var(--ink-3); font-weight: 700; }
+  .row.cols .all { justify-content: flex-end; border-radius: 14px 14px 0 0; }
+  .row.cols .all b { font-size: 30px; }
+  .row.group { flex: 0 0 46px; border-top: 0; align-items: end; }
+  .row.group h2 { grid-column: 1 / 7; margin: 0; padding: 0 0 7px; font-size: 21px; font-weight: 800; letter-spacing: 0.7px; text-transform: uppercase; color: var(--ink-3); display: flex; gap: 16px; align-items: center; }
+  .row.group h2 em { font-style: normal; text-transform: none; letter-spacing: 0; font-weight: 700; font-size: 20px; display: flex; align-items: center; gap: 8px; }
+  .row.group + .row { border-top-color: var(--ink-3); }
+  .row.key { flex-grow: 1.5; }
+  .row.key .n { font-size: 46px; letter-spacing: -1px; }
+  .row.key > .lbl { color: var(--ink); font-weight: 800; font-size: 26px; }
+  .row.key.money { flex-grow: 1.25; }
+  .row.key.money .n { font-size: 36px; letter-spacing: -0.5px; }
+  .row.last .all { border-radius: 0 0 14px 14px; }
+  .n.zero { color: var(--ink-3); font-weight: 700; }
+  .n.bad { color: var(--red); }
+  .n.warn { color: var(--amber); }
+  .n.good { color: var(--green); }
+  .n.na { color: var(--hairline); }
+  .n small { font-size: 20px; font-weight: 700; color: var(--ink-3); letter-spacing: 0; margin-left: 8px; }
+  .pill { display: inline-block; line-height: 1.12; background: var(--accent-soft); color: #fff; border-radius: 8px; padding: 0 10px; margin-right: -10px; box-shadow: inset 0 0 0 1px var(--accent); }
+  em .pill { margin-right: 0; font-size: 18px; font-weight: 800; padding: 2px 9px; }
+
+  /* Schedule grid */
+  .sched { display: flex; height: 100%; }
+  .axis { width: 86px; flex: none; position: relative; margin-top: 66px; }
+  .axis span { position: absolute; right: 14px; transform: translateY(-50%); font-size: 20px; font-weight: 700; color: var(--ink-3); white-space: nowrap; }
+  .axis .now { right: 6px; background: var(--accent); color: #fff; font-weight: 800; padding: 4px 8px; border-radius: 8px; z-index: 3; }
+  .board { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+  .techs { display: flex; flex: 0 0 66px; }
+  .techs h3 { flex: 1 1 0; min-width: 0; margin: 0; display: flex; align-items: center; justify-content: center; font-size: 25px; font-weight: 800; white-space: nowrap; line-height: 1.15; text-align: center; padding-bottom: 6px; box-sizing: border-box; }
+  .techs h3 span { color: var(--ink-3); font-weight: 700; margin-left: 6px; }
+  .techs h3.idle { color: var(--ink-3); }
+  .techs h3.team { flex-direction: column; justify-content: flex-end; gap: 3px; }
+  .techs h3 small { font-size: 17px; font-weight: 800; letter-spacing: 0.6px; text-transform: uppercase; color: var(--t-demo); line-height: 1; }
+  .techs h3 small.role { color: var(--ink-3); }
+  .canvas { position: relative; flex: 1 1 auto; border-top: 2px solid var(--hairline); background: #121214; }
+  .lanes { position: absolute; inset: 0; display: flex; }
+  .lanes i { flex: 1 1 0; border-left: 1px solid var(--hairline); background-image: linear-gradient(to bottom, var(--hairline) 1px, transparent 1px); background-repeat: repeat-y; }
+  .lanes i:last-child { border-right: 1px solid var(--hairline); }
+  .shade { position: absolute; left: 0; right: 0; top: 0; background: rgba(0, 0, 0, 0.55); }
+  .nowline { position: absolute; left: 0; right: 0; height: 3px; background: var(--accent); z-index: 1; }
+  .blk {
+    position: absolute; box-sizing: border-box; border-radius: 10px; padding: 9px 12px 8px; overflow: hidden; z-index: 2;
+    background: color-mix(in srgb, var(--c) 17%, var(--raised));
+    border: 1px solid color-mix(in srgb, var(--c) 42%, var(--raised));
+    border-top: 5px solid var(--c);
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .blk .ty { font-size: 20px; font-weight: 800; color: color-mix(in srgb, var(--c) 50%, #fff); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+  .blk .who { font-size: 27px; font-weight: 800; line-height: 1.1; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; flex: none; }
+  .blk.tight .who { display: block; font-size: 23px; white-space: nowrap; text-overflow: ellipsis; overflow-wrap: normal; }
+  .blk .meta { display: flex; align-items: center; gap: 8px; font-size: 20px; font-weight: 700; color: var(--ink-2); white-space: nowrap; flex: none; }
+  .blk .tag { background: rgba(255,255,255,0.14); color: var(--ink); border-radius: 6px; padding: 1px 7px; font-weight: 800; }
+  .blk .st { display: flex; align-items: center; gap: 6px; font-size: 20px; font-weight: 800; white-space: nowrap; }
+  .blk .st svg { width: 20px; height: 20px; flex: none; fill: currentColor; }
+  .blk.live { background: color-mix(in srgb, var(--c) 30%, var(--raised)); }
+  .blk.live .st { color: #fff; }
+  .blk.live .st svg { animation: pulse 1.8s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: 0.25; } }
+  .blk.late { border-color: var(--amber); border-width: 2px; border-top-width: 5px; background: color-mix(in srgb, var(--amber) 12%, var(--raised)); }
+  .blk.late .st { color: var(--amber); }
+  .blk.done { opacity: 0.5; }
+  .blk.done .st { color: var(--green); }
+  .blk.slim { flex-direction: row; align-items: center; gap: 8px; padding: 0 12px; }
+  .blk.slim .ty { flex: 0 1 auto; }
+  .blk.slim .st { margin-left: auto; }
+
+  /* Job board */
+  .kan { display: flex; gap: 14px; height: 100%; }
+  .kcol { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .khead { border-top: 5px solid var(--c); padding: 10px 2px 4px; flex: none; }
+  .khead div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .khead h3 { margin: 0; font-size: 20px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .khead b { font-size: 34px; font-weight: 800; letter-spacing: -0.5px; line-height: 1; }
+  .khead p { margin: 4px 0 0; font-size: 20px; font-weight: 700; color: var(--ink-2); height: 26px; white-space: nowrap; }
+  .kcard { background: var(--raised); border-radius: 10px; padding: 8px 12px 9px; flex: none; }
+  .kcard .who { font-size: 23px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kcard .meta { display: flex; align-items: center; gap: 8px; margin-top: 4px; font-size: 20px; font-weight: 700; color: var(--ink-2); white-space: nowrap; }
+  .kcard .tag { background: rgba(255,255,255,0.14); color: var(--ink); border-radius: 6px; padding: 1px 7px; font-weight: 800; font-size: 19px; }
+  .kcard .stale { color: var(--amber); font-weight: 800; }
+  .kcard .amt { margin-left: auto; color: var(--ink); font-weight: 800; }
+  .kmore { font-size: 20px; font-weight: 700; color: var(--ink-3); padding: 2px 4px; }
+
+  /* Job map */
+  .map { position: absolute; left: -30px; top: -108px; width: 1920px; height: 1080px; overflow: hidden; background: #050506; z-index: 0; }
+  .head, .strip { position: relative; z-index: 2; }
+  .map .bg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .map .fade { position: absolute; left: 0; right: 0; pointer-events: none; }
+  .map .fade.t { top: 0; height: 210px; background: linear-gradient(to bottom, rgba(5,5,6,0.94) 45%, rgba(5,5,6,0)); }
+  .map .fade.b { bottom: 0; height: 200px; background: linear-gradient(to top, rgba(5,5,6,0.96) 50%, rgba(5,5,6,0)); }
+  .map .safe { position: absolute; left: 92px; top: 136px; width: 1736px; }
+  .map .safe > svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; }
+  .pin { position: absolute; width: 40px; height: 40px; margin: -20px 0 0 -20px; border-radius: 50%; box-sizing: border-box; border: 2.5px solid #fff; background: var(--accent); color: #fff; font-size: 17px; font-weight: 800; letter-spacing: 0.3px; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,0.5); z-index: 2; }
+  .pin.hold { background: #6E6E73; }
+  .pin.today { width: 46px; height: 46px; margin: -23px 0 0 -23px; font-size: 19px; z-index: 4; }
+  .pin.late { border-color: var(--amber); }
+  .office { position: absolute; transform: translate(-50%, -100%); margin-top: -32px; background: #fff; color: #0F172A; font-size: 19px; font-weight: 800; padding: 4px 11px 4px 8px; border-radius: 8px; display: flex; align-items: center; gap: 6px; box-shadow: 0 3px 10px rgba(0,0,0,0.5); z-index: 5; white-space: nowrap; }
+  .office::after { content: ""; position: absolute; left: 50%; bottom: -8px; margin-left: -8px; border: 8px solid transparent; border-top-color: #fff; border-bottom: 0; }
+  .office svg { width: 20px; height: 20px; fill: #0369A1; }
+  .jcard { position: absolute; width: 304px; box-sizing: border-box; background: rgba(28,28,30,0.97); border: 1px solid var(--hairline); border-top: 5px solid var(--c); border-radius: 10px; padding: 8px 12px 9px; box-shadow: 0 6px 18px rgba(0,0,0,0.5); z-index: 3; }
+  .jcard.late { border-color: var(--amber); border-top-color: var(--c); }
+  .jcard h4 { margin: 0 0 3px; font-size: 23px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; gap: 8px; }
+  .jcard h4 .tag { background: rgba(255,255,255,0.14); border-radius: 6px; padding: 1px 7px; font-size: 18px; font-weight: 800; }
+  .jcard .task + .task { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--hairline); }
+  .jcard .ty { font-size: 20px; font-weight: 800; white-space: nowrap; }
+  .jcard .ty b { color: color-mix(in srgb, var(--tc) 50%, #fff); }
+  .jcard .by { display: flex; align-items: center; gap: 8px; font-size: 19px; font-weight: 700; color: var(--ink-2); white-space: nowrap; }
+  .jcard .st { display: inline-flex; align-items: center; gap: 5px; font-weight: 800; color: #fff; margin-left: auto; }
+  .jcard .st.late { color: var(--amber); }
+  .jcard .st svg { width: 18px; height: 18px; fill: currentColor; }
+  .map .key { position: absolute; right: 12px; bottom: 12px; display: flex; gap: 22px; align-items: center; background: rgba(5,5,6,0.9); border-radius: 10px; padding: 8px 16px; font-size: 20px; font-weight: 700; color: var(--ink-2); white-space: nowrap; }
+  .map .key i { display: inline-block; width: 14px; height: 14px; border-radius: 50%; margin-right: 8px; border: 2px solid #fff; vertical-align: -2px; }
+  .map .key small { font-size: 16px; color: var(--ink-3); font-weight: 600; }
+
+  /* Photo feed: newest large on the left, the ones before it in a grid */
+  .feed { display: flex; gap: 14px; height: 100%; }
+  .feed figure { margin: 0; position: relative; overflow: hidden; background: var(--raised); min-height: 0; min-width: 0; }
+  .feed img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .feed .hero { flex: 0 0 600px; border-radius: 14px; }
+  .feed .grid { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: repeat(4, 1fr); grid-template-rows: repeat(3, 1fr); gap: 12px; }
+  .feed .grid figure { border-radius: 10px; }
+  .feed figcaption { position: absolute; left: 0; right: 0; bottom: 0; padding: 44px 14px 10px; background: linear-gradient(to bottom, rgba(0,0,0,0), rgba(0,0,0,0.88) 62%); }
+  .feed figcaption b { display: block; font-size: 21px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .feed figcaption span { display: flex; align-items: center; gap: 7px; font-size: 19px; font-weight: 700; color: var(--ink-2); white-space: nowrap; overflow: hidden; }
+  .feed figcaption .tag { background: rgba(255,255,255,0.18); color: var(--ink); border-radius: 6px; padding: 0 6px; font-weight: 800; flex: none; }
+  .feed .hero figcaption { padding: 90px 20px 16px; }
+  .feed .hero figcaption b { font-size: 34px; letter-spacing: -0.4px; }
+  .feed .hero figcaption span { font-size: 24px; margin-top: 2px; }
+  .feed .when { position: absolute; right: 10px; top: 10px; background: rgba(0,0,0,0.72); color: #fff; font-size: 19px; font-weight: 800; border-radius: 7px; padding: 2px 9px; white-space: nowrap; }
+  .feed .hero .when { right: 16px; top: 16px; font-size: 22px; padding: 5px 12px 5px 5px; display: flex; align-items: center; gap: 10px; }
+  .feed .hero .when b { background: var(--accent); border-radius: 6px; padding: 2px 10px; }
+  .feed figure { cursor: pointer; }
+  .feed.browsing .hero { background: #000; }
+  .feed.browsing .hero img { object-fit: contain; }
+  .feed .grid figure.sel { outline: 5px solid var(--accent); outline-offset: -5px; }
+  .feed.browsing .grid figure:not(.sel) { opacity: 0.55; }
+
+  /* Attention strip */
+  .strip { height: 58px; flex: none; display: flex; align-items: center; gap: 24px; font-size: 22px; font-weight: 700; white-space: nowrap; overflow: hidden; border-top: 1px solid var(--hairline); padding-top: 12px; box-sizing: content-box; }
+  .strip .warn { display: flex; align-items: center; gap: 10px; color: var(--amber); font-weight: 800; background: var(--amber-soft); border-radius: 10px; padding: 0 16px; height: 46px; flex: none; }
+  .strip .warn svg { width: 24px; height: 24px; fill: currentColor; flex: none; }
+  .strip .evs { flex: 1 1 auto; min-width: 0; overflow: hidden; display: flex; align-items: center; gap: 24px; }
+  .strip .ev { color: var(--ink-2); display: flex; align-items: center; gap: 10px; flex: none; }
+  .strip .ev time { color: var(--ink-3); }
+  .strip .ev b { color: var(--ink); font-weight: 800; }
+  .strip .ev.miss b { color: var(--red); }
+  .strip .sep { width: 1px; height: 26px; background: var(--hairline); flex: none; }
+  .strip .sum { flex: none; color: var(--ink-3); }
+
+  @media (prefers-reduced-motion: reduce) { .screen, .screen *, .sweep, .blk.live .st svg { animation: none !important; } .tab i b { display: none; } }
+</style>
+</head>
+<body>
+
+<div id="fit">
+  <div id="stage">
+    <header class="head">
+      <div class="title"><h1 id="title">Stats</h1><p id="subtitle"></p></div>
+      <div class="pager" role="tablist" aria-label="Board screens">
+        <button class="tab" role="tab" id="tab-stats" data-screen="stats" aria-selected="true">Stats<i><b></b></i></button>
+        <button class="tab" role="tab" id="tab-schedule" data-screen="schedule" aria-selected="false">Schedule<i><b></b></i></button>
+        <button class="tab" role="tab" id="tab-board" data-screen="board" aria-selected="false">Jobs<i><b></b></i></button>
+        <button class="tab" role="tab" id="tab-map" data-screen="map" aria-selected="false">Map<i><b></b></i></button>
+        <button class="tab" role="tab" id="tab-photos" data-screen="photos" aria-selected="false">Photos<i><b></b></i></button>
+        <button class="pause" id="pause" aria-pressed="false" aria-label="Pause rotation"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="2" width="5" height="16" rx="1.5"/><rect x="12" y="2" width="5" height="16" rx="1.5"/></svg><span></span></button>
+      </div>
+      <div class="clock"><b id="clock"></b><small id="status">Loading…</small></div>
+    </header>
+
+    <div class="sweep" id="sweep"></div>
+    <div class="screens">
+    <main class="screen" id="screen-stats" role="tabpanel" aria-labelledby="tab-stats"></main>
+    <main class="screen parked" id="screen-schedule" role="tabpanel" aria-labelledby="tab-schedule" aria-hidden="true"></main>
+    <main class="screen parked" id="screen-board" role="tabpanel" aria-labelledby="tab-board" aria-hidden="true"></main>
+    <main class="screen parked" id="screen-map" role="tabpanel" aria-labelledby="tab-map" aria-hidden="true"></main>
+    <main class="screen parked" id="screen-photos" role="tabpanel" aria-labelledby="tab-photos" aria-hidden="true"></main>
+    </div>
+
+    <footer class="strip" id="strip"></footer>
+  </div>
+</div>
+
+<script>
+(function () {
+  var BASE = location.pathname.replace(/\/+$/, '');
+  var MAP = null, HAS_DATA = false;
+  // Everything below is filled by applyData() from GET <board>/data; the shapes are what the render functions read.
+  var LOCS = [], VISITS = [], EVENTS = [], BOARD = [], MAPJOBS = [], PHOTOS = [], PHOTO_DAY = { total: 0, people: 0 };
+  var NOW_MIN = 0, DAY_START = 7 * 60, DAY_END = 19 * 60, DAY_LABEL = '', MONTH_LABEL = '', TZ = 'America/Chicago', BOARD_NAME = '';
+  // Column order: technicians first, then project managers, owners last, then anything nobody is assigned to.
+  var ROLE = {}, ROLE_RANK = { tech: 0, pm: 1, owner: 2, open: 3 }, ROLE_LABEL = { pm: 'Project manager', owner: 'Owner', open: 'Nobody assigned' };
+  var TECHS = [], DEMO_TEAMS = [], COLS = [], COLOF = {}, OFFICE = null;
+  var TYPES = {
+    inspection: ['Inspection', 'var(--t-inspection)'],
+    monitor: ['Monitor', 'var(--t-monitor)'],
+    demo: ['Demo', 'var(--t-demo)'],
+    closeout: ['Closeout', 'var(--t-closeout)']
+  };
+  function typeMeta(v) { return TYPES[v.type] || [v.label || 'Visit', 'var(--t-other)']; }
+  var BOARD_COLORS = { 'Leads': '#A78BFA', 'Estimating': '#22B8D6', 'In Progress': '#4F8FF7', 'Work Complete': '#3DD68C', 'Invoice Created': '#FB923C', 'Invoiced': '#F0763A', 'Pending Payment': '#E0A038' };
+  var COUNT_WORDS = ['', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+
+  // Schedule columns: technicians who work a demo together share one team column; standing demo teams
+  // (the board's settings) stay together even on a day without a demo.
+  function buildCols() {
+    var team = {};
+    TECHS.forEach(function (t) { team[t] = t; });
+    function root(t) { while (team[t] !== t) t = team[t]; return t; }
+    function join(names) { names = names.filter(function (n) { return team[n]; }); for (var i = 1; i < names.length; i++) { var a = root(names[0]), b = root(names[i]); if (a !== b) team[b] = a; } }
+    VISITS.forEach(function (v) { if (v.type === 'demo') join(v.techs); });
+    DEMO_TEAMS.forEach(join);
+    var demo = {};
+    VISITS.forEach(function (v) { if (v.type === 'demo') v.techs.forEach(function (t) { demo[root(t)] = true; }); });
+    DEMO_TEAMS.forEach(function (names) { if (team[names[0]]) demo[root(names[0])] = true; });
+    var cols = [], at = {};
+    TECHS.forEach(function (t) {
+      var r = root(t);
+      if (at[r] == null) { at[r] = cols.length; cols.push({ names: [], demo: !!demo[r] }); }
+      cols[at[r]].names.push(t);
+    });
+    // A team is two or more people; a technician working alone is not a team and sits after the teams.
+    cols.forEach(function (c, i) { c.demo = c.demo && c.names.length > 1; c.i = i; c.rank = ROLE_RANK[ROLE[c.names[0]] || 'tech'] * 10 + (c.names.length > 1 ? 0 : 1); });
+    cols.sort(function (a, b) { return a.rank - b.rank || a.i - b.i; });
+    return cols;
+  }
+
+  function applyData(d) {
+    HAS_DATA = true;
+    TZ = d.tz || TZ; NOW_MIN = d.nowMin || 0; DAY_LABEL = d.dayLabel || ''; MONTH_LABEL = d.monthLabel || ''; BOARD_NAME = d.name || '';
+    LOCS = d.locations || [];
+    var sc = d.schedule || { visits: [], techs: [], roles: {}, demoTeams: [] };
+    VISITS = sc.visits.map(function (v) { var c = {}; for (var k in v) c[k] = v[k]; c.techs = v.techs.length ? v.techs : ['Unassigned']; return c; });
+    ROLE = {}; for (var n in sc.roles) ROLE[n] = sc.roles[n];
+    TECHS = sc.techs.slice().map(function (t, i) { return [t, i]; })
+      .sort(function (a, b) { return ROLE_RANK[ROLE[a[0]] || 'tech'] - ROLE_RANK[ROLE[b[0]] || 'tech'] || a[1] - b[1]; })
+      .map(function (x) { return x[0]; });
+    if (VISITS.some(function (v) { return v.techs[0] === 'Unassigned'; })) { TECHS.push('Unassigned'); ROLE.Unassigned = 'open'; }
+    DEMO_TEAMS = sc.demoTeams || [];
+    COLS = buildCols(); COLOF = {};
+    COLS.forEach(function (c, i) { c.names.forEach(function (t) { COLOF[t] = i; }); });
+    // The first and last visit of the day stretch the grid when they fall outside 7 AM – 7 PM.
+    DAY_START = 7 * 60; DAY_END = 19 * 60;
+    VISITS.forEach(function (v) { if (v.s < DAY_START) DAY_START = Math.floor(v.s / 60) * 60; if (v.e > DAY_END) DAY_END = Math.min(24 * 60, Math.ceil(v.e / 60) * 60); });
+    EVENTS = d.events || [];
+    BOARD = (d.board || []).map(function (c) { c.c = BOARD_COLORS[c.name] || '#8E8E93'; return c; });
+    MAPJOBS = d.mapJobs || [];
+    OFFICE = d.office || null;
+    PHOTOS = (d.photos && d.photos.list) || [];
+    PHOTO_DAY = { total: (d.photos && d.photos.total) || 0, people: (d.photos && d.photos.people) || 0 };
+    if (PH.sel >= PHOTOS.length) { PH.sel = 0; PH.browsing = false; }
+    TITLES.stats[1] = BOARD_NAME + (LOCS.length ? ' · ' + (COUNT_WORDS[LOCS.length] || LOCS.length) + ' locations' : '');
+    TITLES.schedule[1] = 'Today · ' + DAY_LABEL;
+    TITLES.board[1] = 'Mitigation locations · longest in status first';
+    var onSchedule = MAPJOBS.filter(function (j) { return VISITS.some(function (v) { return v.who === j[0]; }); }).length;
+    TITLES.map[1] = MAPJOBS.length + ' jobs in progress · ' + onSchedule + ' on today’s schedule';
+  }
+
+  var ICON = {
+    warn: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5 1.5 21h21L12 2.5Zm-1.2 6.6h2.4v6.2h-2.4V9.1Zm0 7.8h2.4v2.4h-2.4v-2.4Z"/></svg>',
+    check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.3 16.6 4.9 12.2l-1.8 1.8 6.2 6.2L21 8.5l-1.8-1.8-9.9 9.9Z"/></svg>',
+    dot: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6"/></svg>'
+  };
+
+  // ---------- Stats ----------
+  function pct(a, b) { return b ? Math.round(100 * a / b) : null; }
+  function money(v) { return '$' + Math.round(v).toLocaleString('en-US'); }
+  function sum(path, f) { return LOCS.reduce(function (t, l) { var v = l[path][f]; return t + (v == null ? 0 : v); }, 0); }
+  function cell(text, cls) { return '<div class="n ' + (cls || '') + '">' + text + '</div>'; }
+  var NA = cell('–', 'na');
+
+  function countCell(v, badAboveZero) {
+    if (v == null) return NA;
+    return cell(String(v), v === 0 ? 'zero' : (badAboveZero ? 'bad' : ''));
+  }
+  function landCell(v) { return v == null ? NA : cell(v + '%', v < 60 ? 'bad' : (v > 75 ? 'good' : '')); }
+  function rateCell(v) { return v == null ? NA : cell(v + '%', ''); }
+  function missedCell(m, of) {
+    if (m == null) return NA;
+    var p = pct(m, of);
+    return cell(p + '%<small>' + m + ' of ' + of + '</small>', p >= 20 ? 'warn' : '');
+  }
+  function leaderIdx(vals) {
+    var best = -1, bi = -1;
+    vals.forEach(function (v, i) { if (v != null && v > best) { best = v; bi = i; } });
+    return bi;
+  }
+  function row(label, cells, total, cls) {
+    return '<div class="row ' + (cls || '') + '"><div class="lbl">' + label + '</div>' + cells.join('') + '<div class="all">' + total + '</div></div>';
+  }
+  function plainRow(label, vals, fmt, totalVal, lead, cls) {
+    var li = lead ? leaderIdx(vals) : -1;
+    return row(label, vals.map(function (v, i) {
+      if (v == null) return NA;
+      return cell(i === li ? '<span class="pill">' + fmt(v) + '</span>' : fmt(v), '');
+    }), cell(fmt(totalVal), ''), cls);
+  }
+  function group(title, extra) {
+    return '<div class="row group"><h2>' + title + (extra || '') + '</h2><div class="all"></div></div>';
+  }
+
+  function renderStats() {
+    if (!LOCS.length) { document.getElementById('screen-stats').innerHTML = '<div class="empty">' + (HAS_DATA ? 'Stats are not available right now' : '') + '</div>'; return; }
+    var id = function (v) { return String(v); };
+    var m = function (f) { return LOCS.map(function (l) { return l.month[f]; }); };
+    var h = '<div class="matrix">';
+    h += '<div class="row cols"><div></div>' + LOCS.map(function (l) {
+      return '<div>' + (l.logo ? '<span class="logo"><img src="' + BASE + '/' + l.logo + '" alt=""></span>' : '') +
+        (l.logo ? '' : '<b>' + l.name + ' <span>' + l.city + '</span></b>') + '</div>';
+    }).join('') + '<div class="all"><b>Total</b></div></div>';
+
+    h += group('Today');
+    h += row('Leads', LOCS.map(function (l) { return countCell(l.today.leads); }), countCell(sum('today', 'leads')));
+    h += row('Landed', LOCS.map(function (l) { return countCell(l.today.landed); }), countCell(sum('today', 'landed')));
+    h += row('Calls', LOCS.map(function (l) { return countCell(l.today.calls); }), countCell(sum('today', 'calls')));
+    h += row('Missed calls', LOCS.map(function (l) { return countCell(l.today.missed, true); }), countCell(sum('today', 'missed'), true));
+
+    h += group('Jobs · ' + MONTH_LABEL, '<em><span class="pill">00</span>leads the month</em>');
+    h += plainRow('Leads', m('leads'), id, sum('month', 'leads'), true);
+    h += plainRow('Landed', m('landed'), id, sum('month', 'landed'), true);
+    h += row('Land rate', LOCS.map(function (l) { return landCell(pct(l.month.landed, l.month.leads)); }),
+      landCell(pct(sum('month', 'landed'), sum('month', 'leads'))), 'key');
+    h += row('Insurance', LOCS.map(function (l) { return rateCell(pct(l.month.ins, l.month.landed)); }),
+      rateCell(pct(sum('month', 'ins'), sum('month', 'landed'))));
+    var tIns = 0, tTested = 0;
+    LOCS.forEach(function (l) { if (l.month.tested != null) { tIns += l.month.ins; tTested += l.month.tested; } });
+    h += row('Tested', LOCS.map(function (l) { return l.month.tested == null ? NA : rateCell(pct(l.month.tested, l.month.ins)); }),
+      rateCell(pct(tTested, tIns)));
+    h += plainRow('POs referred', m('po'), id, sum('month', 'po'), true);
+
+    h += group('Money · ' + MONTH_LABEL);
+    h += plainRow('Invoiced', m('invoiced'), money, sum('month', 'invoiced'), true);
+    h += plainRow('Collected', m('collected'), money, sum('month', 'collected'), true);
+    h += plainRow('Open AR', m('ar'), money, sum('month', 'ar'), false, 'key money last');
+    h += '</div>';
+    document.getElementById('screen-stats').innerHTML = h;
+  }
+
+  // ---------- Schedule ----------
+  function short(name) { var p = name.split(' '); return p[0] + '<span>' + p[1].charAt(0) + '.</span>'; }
+  // "Late" (a visit past its window and not marked done) is off for now: crews complete visits in JobNimbus,
+  // and until those completions reach DryOps the flag is wrong too often. Set to true to bring it back.
+  var SHOW_LATE = false;
+  function stateOf(v) {
+    if (v.status === 'completed') return 'done';
+    if (v.status === 'in_progress') return 'live';
+    if (SHOW_LATE && v.e <= NOW_MIN) return 'late';
+    return '';
+  }
+  // A crew in neighbouring columns shares one wide block; the same customer + type overlapping merges into one.
+  function buildBlocks() {
+    var out = [];
+    VISITS.forEach(function (v) {
+      var idx = v.techs.map(function (t) { return COLOF[t]; }).sort(function (a, b) { return a - b; }).filter(function (c, i, all) { return i === 0 || c !== all[i - 1]; });
+      var runs = [], cur = [idx[0]];
+      for (var i = 1; i < idx.length; i++) { if (idx[i] === idx[i - 1] + 1) cur.push(idx[i]); else { runs.push(cur); cur = [idx[i]]; } }
+      runs.push(cur);
+      runs.forEach(function (r) {
+        var b = { type: v.type, label: v.label, pct: v.pct, s: v.s, e: v.e, loc: v.loc, who: v.who, status: v.status, c0: r[0], c1: r[r.length - 1], n: 1 };
+        var m = out.filter(function (o) { return o.who === b.who && o.type === b.type && o.c0 === b.c0 && o.c1 === b.c1 && b.s < o.e && o.s < b.e; })[0];
+        if (m) { m.s = Math.min(m.s, b.s); m.e = Math.max(m.e, b.e); m.n += 1; } else out.push(b);
+      });
+    });
+    function hit(a, b) { return a !== b && a.s < b.e && b.s < a.e && a.c0 <= b.c1 && b.c0 <= a.c1; }
+    out.sort(function (a, b) { return a.s - b.s || b.e - a.e; });
+    out.forEach(function (b, i) {
+      var used = out.slice(0, i).filter(function (o) { return hit(o, b); }).map(function (o) { return o.lane; });
+      var lane = 0; while (used.indexOf(lane) >= 0) lane++;
+      b.lane = lane;
+    });
+    out.forEach(function (b) {
+      b.lanes = 1 + Math.max.apply(null, [b.lane].concat(out.filter(function (o) { return hit(o, b); }).map(function (o) { return o.lane; })));
+    });
+    return out;
+  }
+
+  function renderSchedule() {
+    if (!COLS.length) { document.getElementById('screen-schedule').innerHTML = '<div class="empty">' + (HAS_DATA ? 'No visits on the schedule today' : '') + '</div>'; return; }
+    var H = AREA_H - 66 - 2, ppm = H / (DAY_END - DAY_START), hourPx = 60 * ppm, N = COLS.length;
+    var nowY = (NOW_MIN - DAY_START) * ppm;
+    var axis = '';
+    for (var mm = DAY_START; mm < DAY_END; mm += 60) {
+      var hr = mm / 60, lab = (hr % 12 === 0 ? 12 : hr % 12) + (hr < 12 ? ' AM' : ' PM');
+      if (Math.abs(mm - NOW_MIN) > 24 || NOW_MIN < DAY_START || NOW_MIN > DAY_END) axis += '<span style="top:' + ((mm - DAY_START) * ppm) + 'px">' + lab + '</span>';
+    }
+    var showNow = NOW_MIN >= DAY_START && NOW_MIN <= DAY_END;
+    if (showNow) axis += '<span class="now" style="top:' + nowY + 'px">' + clock(NOW_MIN) + '</span>';
+
+    var busy = {};
+    VISITS.forEach(function (v) { if (v.e > NOW_MIN) v.techs.forEach(function (t) { busy[t] = true; }); });
+    var heads = COLS.map(function (c) {
+      var live = c.names.some(function (t) { return busy[t]; });
+      var label = c.names.map(function (t) { return t.split(' ')[0]; }).join(' + ');
+      var role = ROLE_LABEL[ROLE[c.names[0]]];
+      var tagLine = c.demo ? '<small>Demo team</small>' : (role ? '<small class="' + (ROLE[c.names[0]] === 'open' ? 'open' : 'role') + '">' + role + '</small>' : '');
+      return '<h3 class="team' + (live ? '' : ' idle') + '">' + tagLine + '<div>' + label + '</div></h3>';
+    }).join('');
+    var lanes = COLS.map(function () { return '<i style="background-size:100% ' + hourPx + 'px"></i>'; }).join('');
+
+    var blocks = buildBlocks().map(function (b) {
+      var meta = typeMeta(b), st = stateOf(b), span = b.c1 - b.c0 + 1;
+      var top = (Math.max(b.s, DAY_START) - DAY_START) * ppm + 2;
+      var hgt = (Math.min(b.e, DAY_END) - Math.max(b.s, DAY_START)) * ppm - 4;
+      var colW = 100 / N, w = span * colW / b.lanes, left = b.c0 * colW + b.lane * w;
+      var slim = hgt < 70, roomy = hgt > 135;
+      var stHtml = st === 'late' ? '<div class="st">' + ICON.warn + 'Late</div>'
+        : st === 'live' ? '<div class="st">' + ICON.dot + (b.pct ? b.pct + '% done' : 'In progress') + '</div>'
+        : st === 'done' ? '<div class="st">' + ICON.check + 'Done</div>' : '';
+      var inner = slim
+        ? '<div class="ty">' + meta[0] + (span > 1 ? ' · ' + b.who : '') + '</div>' + stHtml
+        : '<div class="ty">' + meta[0] + '</div><div class="who">' + b.who + '</div>' +
+          '<div class="meta"><span class="tag">' + b.loc + '</span>' + (b.n > 1 ? b.n + ' visits' : '') + (roomy ? '' : stHtml) + '</div>' +
+          (roomy ? stHtml : '');
+      return '<div class="blk ' + st + (slim ? ' slim' : '') + (!slim && !roomy ? ' tight' : '') + '" style="--c:' + meta[1] + ';top:' + top + 'px;height:' + hgt +
+        'px;left:calc(' + left + '% + 5px);width:calc(' + w + '% - 9px)">' + inner + '</div>';
+    }).join('');
+
+    document.getElementById('screen-schedule').innerHTML =
+      '<div class="sched"><div class="axis">' + axis + '</div><div class="board"><div class="techs">' + heads +
+      '</div><div class="canvas"><div class="lanes">' + lanes + '</div><div class="shade" style="height:' + nowY +
+      'px"></div><div class="nowline" style="top:' + nowY + 'px"></div>' + blocks + '</div></div></div>';
+  }
+
+  // ---------- Job board ----------
+  function renderBoard() {
+    if (!BOARD.length) { document.getElementById('screen-board').innerHTML = '<div class="empty">' + (HAS_DATA ? 'No jobs to show' : '') + '</div>'; return; }
+    var h = '<div class="kan">' + BOARD.map(function (col) {
+      var cards = col.cards.map(function (c) {
+        var stale = col.staleAfter != null && c[2] > col.staleAfter;
+        return '<div class="kcard"><div class="who">' + c[0] + '</div><div class="meta"><span class="tag">' + c[1] + '</span>' +
+          '<span class="' + (stale ? 'stale' : '') + '">' + c[2] + 'd</span>' + (c[3] != null ? '<span class="amt">' + money(c[3]) + '</span>' : '') + '</div></div>';
+      }).join('');
+      var more = col.n - col.cards.length;
+      return '<section class="kcol" style="--c:' + col.c + '"><div class="khead"><div><h3>' + col.name + '</h3><b>' + col.n + '</b></div><p>' +
+        (col.total != null ? money(col.total) + ' due' : '') + '</p></div>' + cards + (more > 0 ? '<div class="kmore">+ ' + more + ' more</div>' : '') + '</section>';
+    }).join('') + '</div>';
+    document.getElementById('screen-board').innerHTML = h;
+  }
+
+  // ---------- Job map ----------
+  function initials(name) {
+    var w = name.replace(/[^A-Za-z ]/g, ' ').trim().split(/\s+/);
+    return (w[0].charAt(0) + (w.length > 1 ? w[w.length - 1].charAt(0) : '')).toUpperCase();
+  }
+  function clock(min) { var h = Math.floor(min / 60), m = min % 60; return (h % 12 === 0 ? 12 : h % 12) + (m ? ':' + (m < 10 ? '0' : '') + m : ''); }
+  function windowLabel(v) {
+    if (v.e - v.s >= 480) return 'All day';
+    return clock(v.s) + '–' + clock(v.e) + (v.e <= 720 ? ' AM' : ' PM');
+  }
+  function crewLabel(techs) { return techs.length > 1 ? techs.map(function (t) { return t.split(' ')[0]; }).join(' + ') : techs[0]; }
+
+  // The base map is thousands of line segments. Drawn as live shapes it has to be redrawn whenever the screen is
+  // repainted; baked once into a bitmap it is just an image.
+  var MAP_CANVAS = null, baking = false;
+  function mapBaseSvg(offY) {
+    return '<g transform="translate(0,' + offY + ')"><path d="' + MAP.water + '" fill="#0E1B29" />' +
+      '<path d="' + MAP.trunk + '" fill="none" stroke="#2A2A2D" stroke-width="1.6" stroke-linejoin="round" />' +
+      '<path d="' + MAP.motorway + '" fill="none" stroke="#3F3F44" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" />' +
+      MAP.cities.map(function (c) {
+        return '<text x="' + c[1] + '" y="' + (c[2] + 6) + '" text-anchor="middle" font-family="Roboto, Helvetica, Arial, sans-serif" font-size="' + (c[3] ? 26 : 19) + '" font-weight="' + (c[3] ? 800 : 700) +
+          '" fill="' + (c[3] ? '#AEAEB2' : '#8E8E93') + '" paint-order="stroke" stroke="#050506" stroke-width="5" stroke-linejoin="round">' + c[0] + '</text>';
+      }).join('') + '</g>';
+  }
+  function bakeMap() {
+    if (baking || !MAP || MAP.img) return;
+    baking = true;
+    var k = Math.min(HEAVY ? 1.5 : 2, Math.max(1, window.devicePixelRatio || 1) * (parseFloat((document.getElementById('stage').style.transform.match(/scale\(([\d.]+)\)/) || [0, 1])[1]) || 1));
+    var w = Math.round(1920 * k), h = Math.round(1080 * k);
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '" viewBox="-92 -136 1920 1080"><rect x="-92" y="-136" width="1920" height="1080" fill="#050506"/>' +
+      mapBaseSvg((SCREEN_H - MAP.h) / 2) + '</svg>';
+    var img = new Image();
+    img.onload = function () {
+      try {
+        var c = document.createElement('canvas'); c.width = w; c.height = h; c.className = 'bg';
+        c.getContext('2d').drawImage(img, 0, 0, w, h);
+        MAP_CANVAS = c; renderMap();
+      } catch (e) { /* keep the live shapes */ }
+    };
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  }
+
+  function renderMap() {
+    var el = document.getElementById('screen-map');
+    if (!MAP) { el.innerHTML = ''; return; }
+    if (!MAP_CANVAS && !MAP.img) bakeMap();
+    var W = 1736, H = SCREEN_H, offY = (H - MAP.h) / 2;
+    function px(lat, lng) {
+      var x = (lng + 180) / 360 * MAP.n;
+      var r = lat * Math.PI / 180, y = (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * MAP.n;
+      return [(x - MAP.ox) * MAP.S, (y - MAP.oy) * MAP.S + offY];
+    }
+    var jobs = MAPJOBS.map(function (j) {
+      var p = px(j[3], j[4]);
+      var tasks = VISITS.filter(function (v) { return v.who === j[0]; }).sort(function (a, b) { return a.s - b.s || (a.e - a.s) - (b.e - b.s); });
+      return { who: j[0], loc: j[1], hold: !!j[5], x: p[0], y: p[1], tasks: tasks, late: tasks.some(function (v) { return stateOf(v) === 'late'; }) };
+    });
+
+    var OFF = OFFICE ? px(OFFICE.lat, OFFICE.lng) : [-999, -999];
+    // Cards for jobs on today's schedule: try spots around the pin, keep the one that covers the least.
+    var CW = 304, placed = [], lines = '', cards = '';
+    var today = jobs.filter(function (j) { return j.tasks.length; }).sort(function (a, b) { return a.y - b.y; });
+    today.forEach(function (j) {
+      var ch = 46 + j.tasks.length * 56 + (j.tasks.length - 1) * 11, best = null;
+      // Search a grid of spots near the pin: never over another card, avoid covering pins, stay close.
+      for (var gx = -460; gx <= 460; gx += 20) for (var gy = -340; gy <= 340; gy += 14) {
+        var x = j.x + gx, y = j.y + gy;
+        if (x < 8 || y < 8 || x + CW > W - 8 || y + ch > H - 8 || (x < 260 && y + ch > H - 80) || (x + CW > W - 470 && y + ch > H - 60)) continue;
+        var dx = Math.max(x - j.x, 0, j.x - (x + CW)), dy = Math.max(y - j.y, 0, j.y - (y + ch)), dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < 30) continue;
+        var cost = dist, clash = false;
+        for (var ci = 0; ci < placed.length; ci++) { var c = placed[ci]; if (x < c.x + CW + 12 && c.x < x + CW + 12 && y < c.y + c.h + 12 && c.y < y + ch + 12) { clash = true; break; } }
+        if (clash) continue;
+        jobs.forEach(function (o2) { if (o2 !== j && o2.x > x - 26 && o2.x < x + CW + 26 && o2.y > y - 26 && o2.y < y + ch + 26) cost += o2.tasks.length ? 900 : 500; });
+        if (x < OFF[0] + 70 && OFF[0] - 70 < x + CW && y < OFF[1] - 22 && OFF[1] - 74 < y + ch) cost += 2500;
+        MAP.cities.forEach(function (c) { var hw = c[0].length * (c[3] ? 13 : 8) + 20, cy2 = c[2] + offY + (MAP.img ? -8 : 0); if (x < c[1] + hw && c[1] - hw < x + CW && y < cy2 + 22 && cy2 - 22 < y + ch) cost += c[3] ? 700 : 200; });
+        if (!best || cost < best.cost) best = { x: x, y: y, h: ch, cost: cost };
+      }
+      if (!best) return;
+      placed.push(best);
+      var ax = Math.max(best.x, Math.min(j.x, best.x + CW)), ay = Math.max(best.y, Math.min(j.y, best.y + ch));
+      lines += '<line x1="' + j.x.toFixed(1) + '" y1="' + j.y.toFixed(1) + '" x2="' + ax.toFixed(1) + '" y2="' + ay.toFixed(1) + '" />';
+      var lead = j.tasks.slice().sort(function (a, b) { return (b.e - b.s) - (a.e - a.s); })[0];
+      cards += '<div class="jcard' + (j.late ? ' late' : '') + '" style="--c:' + typeMeta(lead)[1] + ';left:' + best.x + 'px;top:' + best.y + 'px"><h4><span class="tag">' + j.loc + '</span>' + j.who + '</h4>' +
+        j.tasks.map(function (v) {
+          var st = stateOf(v), meta = typeMeta(v);
+          var stHtml = st === 'late' ? '<span class="st late">' + ICON.warn + 'Late</span>' : st === 'live' ? '<span class="st">' + ICON.dot + (v.pct ? v.pct + '% done' : 'In progress') + '</span>' : st === 'done' ? '<span class="st">' + ICON.check + 'Done</span>' : '';
+          return '<div class="task" style="--tc:' + meta[1] + '"><div class="ty"><b>' + meta[0] + '</b> · ' + windowLabel(v) + '</div><div class="by">' + crewLabel(v.techs) + stHtml + '</div></div>';
+        }).join('') + '</div>';
+    });
+    var pins = jobs.map(function (j) {
+      return '<div class="pin' + (j.hold ? ' hold' : '') + (j.tasks.length ? ' today' : '') + (j.late ? ' late' : '') + '" style="left:' + j.x.toFixed(1) + 'px;top:' + j.y.toFixed(1) + 'px">' + initials(j.who) + '</div>';
+    }).join('');
+    // Base map: an Apple Maps snapshot (dark, muted, no points of interest) from the server's Apple Maps key;
+    // without one it falls back to shapes drawn from OpenStreetMap data.
+    var base = MAP.img ? '<image href="' + MAP.img + '" x="0" y="' + offY + '" width="' + MAP.w + '" height="' + MAP.h + '" preserveAspectRatio="none" />'
+      : '<g transform="translate(0,' + offY + ')"><path d="' + MAP.water + '" fill="#0E1B29" />' +
+      '<path d="' + MAP.trunk + '" fill="none" stroke="#2A2A2D" stroke-width="1.6" stroke-linejoin="round" />' +
+      '<path d="' + MAP.motorway + '" fill="none" stroke="#3F3F44" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" />' +
+      MAP.cities.map(function (c) {   // names are part of the Apple image; this draws them only for the fallback map
+        return '<text x="' + c[1] + '" y="' + (c[2] + 6) + '" text-anchor="middle" font-size="' + (c[3] ? 26 : 19) + '" font-weight="' + (c[3] ? 800 : 700) +
+          '" fill="' + (c[3] ? '#AEAEB2' : '#8E8E93') + '" paint-order="stroke" stroke="#050506" stroke-width="5" stroke-linejoin="round">' + c[0] + '</text>';
+      }).join('') + '</g>';
+    var office = '';
+    if (OFFICE) {
+      var op = px(OFFICE.lat, OFFICE.lng);
+      office = '<div class="office" style="left:' + op[0].toFixed(1) + 'px;top:' + op[1].toFixed(1) + 'px"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V4.5L13 2v4h7v15h-6v-4h-4v4H4Zm3-4h2v-2H7v2Zm0-4h2v-2H7v2Zm0-4h2V7H7v2Zm8 8h2v-2h-2v2Zm0-4h2v-2h-2v2Z"/></svg>' + (OFFICE.label || 'Office') + '</div>';
+    }
+    // The map fills the whole stage behind the header and the strip; pins and cards stay in the clear middle ("safe") area.
+    el.innerHTML = '<div class="map">' + (MAP_CANVAS ? '' : '<svg class="bg" viewBox="-92 -136 1920 1080" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Map">' + base + '</svg>') +
+      '<div class="fade t"></div><div class="fade b"></div><div class="safe" style="height:' + H + 'px">' +
+      '<svg viewBox="0 0 ' + W + ' ' + H + '" aria-hidden="true"><g stroke="#fff" stroke-opacity="0.75" stroke-width="2">' + lines + '</g></svg>' + pins + office + cards +
+      '<div class="key"><span><i style="background:#2A8FD3"></i>In progress</span><span><i style="background:#6E6E73"></i>Pending abatement</span>' + (MAP.img ? '' : '<small>© OpenStreetMap contributors</small>') + '</div></div></div>';
+    if (MAP_CANVAS) { var holder = el.querySelector('.map'); holder.insertBefore(MAP_CANVAS, holder.firstChild); }
+  }
+
+  // ---------- Photo feed ----------
+  // Feed: newest photo large, the twelve before it in a grid.
+  // OK pauses the rotation, as on every screen, with nothing highlighted. Browsing starts with Down (or a click):
+  // Left / Right step one photo, Up / Down one row; Back or OK leaves it.
+  var PH = { browsing: false, sel: 0, idle: null, wasPaused: false };
+  function renderPhotos() {
+    var el = document.getElementById('screen-photos');
+    if (!PHOTOS.length) { el.innerHTML = '<div class="empty">' + (HAS_DATA ? 'No photos yet today' : '') + '</div>'; TITLES.photos[1] = ''; if (current === 'photos') document.getElementById('subtitle').textContent = ''; return; }
+    function cap(ph) {
+      return '<figcaption><b>' + ph.by + '</b><span><i class="tag" style="font-style:normal">' + ph.loc + '</i>' + ph.who + (ph.room ? ' · ' + ph.room : '') + '</span></figcaption>';
+    }
+    var hero = PHOTOS[PH.sel], first = PH.browsing ? Math.floor(PH.sel / 12) * 12 : 1;
+    var tiles = PHOTOS.slice(first, first + 12).map(function (ph, i) {
+      var idx = first + i;
+      return '<figure data-i="' + idx + '" class="' + (PH.browsing && idx === PH.sel ? 'sel' : '') + '"><img src="' + BASE + '/photo/' + ph.id + '" alt="" loading="lazy"><time class="when">' + ph.t + '</time>' + cap(ph) + '</figure>';
+    }).join('');
+    var chip = PH.browsing ? '<b>' + (PH.sel + 1) + ' of ' + PHOTOS.length + '</b>' : '<b>Latest</b>';
+    el.innerHTML = '<div class="feed' + (PH.browsing ? ' browsing' : '') + '"><figure class="hero" data-i="' + PH.sel + '"><img src="' + BASE + '/photo/' + hero.id + '?l=1" alt=""><time class="when">' + chip + hero.t + '</time>' + cap(hero) + '</figure>' +
+      '<div class="grid">' + tiles + '</div></div>';
+    var sub = PH.browsing ? 'Arrows to browse · Back to leave' : PHOTO_DAY.total + ' today · ' + PHOTO_DAY.people + ' people · press OK to browse';
+    TITLES.photos[1] = sub;
+    if (current === 'photos') document.getElementById('subtitle').textContent = sub;
+  }
+  function photoBrowse(on, at) {
+    if (on && !PH.browsing) PH.wasPaused = paused;   // leaving browsing puts the rotation back the way it was
+    PH.browsing = on; PH.sel = on ? Math.max(0, Math.min(PHOTOS.length - 1, at || 0)) : 0;
+    clearTimeout(PH.idle);
+    if (on) PH.idle = setTimeout(function () { photoBrowse(false); }, 120000);   // an abandoned remote hands the board back
+    renderPhotos();
+    setPaused(on ? true : PH.wasPaused);
+  }
+  function photoStep(d) { photoBrowse(true, (PH.sel + d + PHOTOS.length) % PHOTOS.length); }
+  // Down / Up move one row (four photos); the grid turns to the next twelve when the selection leaves it.
+  function photoRow(d) {
+    var to = PH.sel + d * 4;
+    if (to < 0) return;
+    photoBrowse(true, Math.min(to, PHOTOS.length - 1));
+  }
+  // The TV app asks this when Back is pressed: true = handled here, false = let the app close.
+  window.boardBack = function () { if (PH.browsing) { photoBrowse(false); return true; } return false; };
+  document.getElementById('screen-photos').addEventListener('click', function (e) {
+    var f = e.target.closest ? e.target.closest('figure[data-i]') : null;
+    if (f) photoBrowse(true, Number(f.getAttribute('data-i')));
+  });
+
+  // ---------- Strip ----------
+  function counts() {
+    var c = { late: 0, live: 0, done: 0 };
+    VISITS.forEach(function (v) { var st = stateOf(v); if (st) c[st]++; });
+    return c;
+  }
+  function renderStrip() {
+    var COUNTS = counts();
+    var h = '';
+    if (COUNTS.late) h += '<div class="warn">' + ICON.warn + COUNTS.late + (COUNTS.late === 1 ? ' visit late, not marked done' : ' visits late, not marked done') + '</div>';
+    h += '<div class="evs">' + EVENTS.map(function (e) {
+      return '<div class="ev' + (e.miss ? ' miss' : '') + '"><time>' + e.t + '</time><b>' + e.loc + '</b>' + e.text + '</div>';
+    }).join('<div class="sep"></div>') + '</div>';
+    h += '<div class="sum">' + VISITS.length + ' visits · ' + COUNTS.done + ' done · ' + COUNTS.live + ' in progress</div>';
+    document.getElementById('strip').innerHTML = h;
+  }
+
+  // ---------- Rotation, remote keys, scaling ----------
+  var ORDER = ['stats', 'schedule', 'board', 'map', 'photos'], current = 'stats', paused = false, ROTATE_MS = 40000, timer = null;
+  var TITLES = { stats: ['Stats', ''], schedule: ['Team schedule', ''], photos: ['Photo feed', ''], board: ['Job board', ''], map: ['Job map', ''] };
+  var SCREEN_H = 808;   // the map's clear middle area (pins and cards), centred on the stage
+  var AREA_H = 1080 - 2 * 22 - 72 - 71 - 2 * 14;   // the height every other screen has between the header and the strip
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches, booted = false;
+
+  // What settles in, and how, when a screen arrives: [selector, animation class, ms between elements, ms before the first].
+  var ARRIVALS = {
+    stats: [['.row', 'rise', 24, 60]],
+    schedule: [['.techs h3', 'rise', 26, 40], ['.blk', 'rise', 30, 160], ['.axis span', 'fadein', 0, 120]],
+    board: [['.kcol', 'rise', 55, 40]],
+    map: [['.pin', 'pop', 20, 180], ['.office', 'fadein', 0, 500], ['.jcard', 'rise', 70, 520], ['.safe > svg', 'fadein', 0, 700]],
+    photos: [['.hero', 'rise', 0, 40], ['.grid figure', 'rise', 34, 140]]
+  };
+  var swapTimer = null, settleTimer = null;
+  // ?perf=1 on the board address makes the page report how smoothly each change of screen ran (to the browser console).
+  var PERF = /[?&]perf=1/.test(location.search);
+  var ANIM = (/[?&]anim=(\w+)/.exec(location.search) || [])[1] || 'full';   // full | fade | none (for comparing on a TV)
+  function probe(label) {
+    if (!PERF || !window.requestAnimationFrame) return;
+    var t0 = performance.now(), last = t0, gaps = [];
+    function frame(now) {
+      gaps.push(now - last); last = now;
+      if (now - t0 < 1600) return requestAnimationFrame(frame);
+      var worst = Math.max.apply(null, gaps), slow = gaps.filter(function (g) { return g > 34; }).length;
+      console.log('BOARDPERF ' + label + ' frames=' + gaps.length + ' first=' + Math.round(gaps[0]) + 'ms worst=' + Math.round(worst) + 'ms slow=' + slow + ' fps=' + Math.round(gaps.length / 1.6));
+    }
+    requestAnimationFrame(frame);
+  }
+  function park(el) { el.className = 'screen parked'; el.setAttribute('aria-hidden', 'true'); }
+  // On a 4K surface every extra moving layer is four times the pixels: the parts of a screen settle in one by
+  // one only below that, and the whole screen moves as one layer above it.
+  var HEAVY = (window.devicePixelRatio || 1) > 2.5;
+  // Which screens stay drawn while they are not showing. Below 4K: all of them. At 4K a drawn screen is about
+  // 33 MB of picture, and five of them (plus the map and the photos) is more than a TV gives one page, so only
+  // the screen that comes next is kept ready; the others are dropped until their turn approaches.
+  var arrangeTimer = null, KEEP_ALL = /[?&]keep=all/.test(location.search);
+  function arrange() {
+    var next = ORDER[(ORDER.indexOf(current) + 1) % ORDER.length];
+    ORDER.forEach(function (s) {
+      var el = document.getElementById('screen-' + s);
+      if (s === current || /\b(in|out)\b/.test(el.className)) return;
+      if (KEEP_ALL || s === next) park(el);
+      else { el.className = 'screen gone'; el.setAttribute('aria-hidden', 'true'); }
+    });
+  }
+  function swap(from, to, dir) {
+    probe((from || '-') + '>' + to);
+    var a = from ? document.getElementById('screen-' + from) : null, b = document.getElementById('screen-' + to);
+    clearTimeout(swapTimer); clearTimeout(settleTimer);
+    ORDER.forEach(function (s) {
+      var el = document.getElementById('screen-' + s);
+      if (el !== a && el !== b && /\b(in|out)\b/.test(el.className)) park(el);
+    });
+    b.removeAttribute('aria-hidden');
+    clearTimeout(arrangeTimer);
+    if (!a || a === b || reduce || ANIM === 'none') { if (a && a !== b) park(a); b.className = 'screen'; arrangeTimer = setTimeout(arrange, 600); return; }
+    var way = (dir < 0 ? ' back' : ' fwd') + (ANIM === 'fade' ? ' plain' : '');
+    a.className = 'screen out' + way;
+    b.className = 'screen in' + way;
+    var marked = [];
+    (ANIM === 'fade' || HEAVY ? [] : ARRIVALS[to] || []).forEach(function (rule) {
+      var els = b.querySelectorAll(rule[0]);
+      for (var i = 0; i < els.length; i++) { els[i].classList.add(rule[1]); els[i].style.animationDelay = (rule[3] + Math.min(i, 30) * rule[2]) + 'ms'; marked.push([els[i], rule[1]]); }
+    });
+    var line = document.getElementById('sweep');
+    line.className = 'sweep' + (dir < 0 ? ' back' : ''); void line.offsetWidth; line.className += ' run';
+    swapTimer = setTimeout(function () { park(a); }, 360);
+    arrangeTimer = setTimeout(arrange, HEAVY ? 1100 : 400);
+    // Once everything has settled the animation classes come off, so a later redraw of the screen does not replay them.
+    settleTimer = setTimeout(function () {
+      b.className = 'screen';
+      marked.forEach(function (m) { m[0].classList.remove(m[1]); m[0].style.animationDelay = ''; });
+    }, HEAVY ? 800 : 2200);
+  }
+
+  function show(name, fromHash, dir) {
+    if (PH.browsing && name !== 'photos') { PH.browsing = false; PH.sel = 0; clearTimeout(PH.idle); paused = PH.wasPaused; renderPhotos(); }
+    var from = current;
+    if (dir == null) dir = ORDER.indexOf(name) >= ORDER.indexOf(from) ? 1 : -1;
+    current = name;
+    ORDER.forEach(function (s) { document.getElementById('tab-' + s).setAttribute('aria-selected', String(s === name)); });
+    swap(booted ? from : null, name, dir);
+    booted = true;
+    document.getElementById('title').textContent = TITLES[name][0];
+    document.getElementById('subtitle').textContent = TITLES[name][1];
+    if (!fromHash) { try { history.replaceState(null, '', '#' + name); } catch (e) {} }
+    restart();
+  }
+  function restart() {
+    clearTimeout(timer);
+    var bars = document.querySelectorAll('.tab i b');
+    for (var i = 0; i < bars.length; i++) { bars[i].style.transition = 'none'; bars[i].style.transform = 'scaleX(0)'; }
+    var bar = document.querySelector('#tab-' + current + ' i b');
+    if (paused) { if (bar) bar.style.transform = 'scaleX(1)'; return; }
+    if (bar && !reduce) {
+      void bar.offsetWidth;
+      bar.style.transition = 'transform ' + ROTATE_MS + 'ms linear';
+      bar.style.transform = 'scaleX(1)';
+    }
+    timer = setTimeout(function () { show(ORDER[(ORDER.indexOf(current) + 1) % ORDER.length], false, 1); }, ROTATE_MS);
+  }
+  function setPaused(p) {
+    paused = p;
+    var btn = document.getElementById('pause');
+    btn.setAttribute('aria-pressed', String(p));
+    btn.setAttribute('aria-label', p ? 'Resume rotation' : 'Pause rotation');
+    btn.querySelector('span').textContent = p ? 'Paused' : '';
+    restart();
+  }
+  function step(d) { show(ORDER[(ORDER.indexOf(current) + d + ORDER.length) % ORDER.length], false, d); }
+
+  document.querySelectorAll('.tab').forEach(function (t) {
+    t.addEventListener('click', function () { show(t.getAttribute('data-screen')); });
+  });
+  document.getElementById('pause').addEventListener('click', function () { setPaused(!paused); });
+  document.addEventListener('keydown', function (e) {
+    var onPhotos = current === 'photos';
+    if (onPhotos && PH.browsing) {
+      if (e.key === 'ArrowRight') photoStep(1);
+      else if (e.key === 'ArrowLeft') photoStep(-1);
+      else if (e.key === 'ArrowDown') photoRow(1);
+      else if (e.key === 'ArrowUp') photoRow(-1);
+      else if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'Enter') photoBrowse(false);
+      else return;
+      e.preventDefault(); return;
+    }
+    if (e.key === 'ArrowRight') { step(1); e.preventDefault(); }
+    else if (e.key === 'ArrowLeft') { step(-1); e.preventDefault(); }
+    else if (onPhotos && e.key === 'ArrowDown') { photoBrowse(true, 0); e.preventDefault(); }   // OK only pauses here, as on every screen; Down starts browsing
+    else if ((e.key === 'Enter' || e.key === ' ') && !(e.target && e.target.closest && e.target.closest('button'))) { setPaused(!paused); e.preventDefault(); }
+  });
+  window.addEventListener('hashchange', function () {
+    var n = location.hash.replace('#', '');
+    if (ORDER.indexOf(n) >= 0 && n !== current) show(n, true);
+  });
+
+  function fit() {
+    var box = document.getElementById('fit');
+    var k = Math.min(box.clientWidth / 1920, box.clientHeight / 1080);
+    document.getElementById('stage').style.transform = 'scale(' + k + ')';
+  }
+  window.addEventListener('resize', fit);
+
+  // ---------- Live data ----------
+  var lastOk = 0, failures = 0;
+  var drawn = {};
+  function draw(name, signature, fn) { if (drawn[name] === signature) return; drawn[name] = signature; fn(); }
+  function renderAll() {
+    var visits = JSON.stringify(VISITS);
+    draw('stats', JSON.stringify(LOCS) + MONTH_LABEL, renderStats);
+    draw('schedule', visits + NOW_MIN + JSON.stringify(COLS), renderSchedule);
+    draw('board', JSON.stringify(BOARD), renderBoard);
+    draw('map', JSON.stringify(MAPJOBS) + visits + JSON.stringify(OFFICE) + !!MAP, renderMap);
+    draw('photos', PHOTOS.map(function (p) { return p.id; }).join(',') + PHOTO_DAY.total, renderPhotos);
+    renderStrip();
+    document.getElementById('subtitle').textContent = TITLES[current][1];
+  }
+  function clockText(date) {
+    try { return new Intl.DateTimeFormat('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' }).format(date); }
+    catch (e) { return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
+  }
+  function tick() {
+    var now = new Date(), el = document.getElementById('status');
+    document.getElementById('clock').textContent = clockText(now);
+    if (!lastOk) { el.textContent = failures ? 'Can’t reach DryOps, retrying' : 'Loading…'; el.className = failures ? 'stale' : ''; return; }
+    var stale = failures > 0 || now - lastOk > 150000;
+    el.textContent = stale ? 'Offline · last updated ' + clockText(new Date(lastOk)) : 'Live · updated ' + clockText(new Date(lastOk));
+    el.className = stale ? 'stale' : '';
+  }
+  function getJson(url) {
+    return fetch(url, { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+  }
+  function refresh() {
+    return getJson(BASE + '/data').then(function (d) {
+      applyData(d); lastOk = Date.now(); failures = 0; renderAll();
+      if (d.map && !MAP) return getJson('/board/map-' + d.map + '.json').then(function (m) { MAP = m; renderMap(); }).catch(function () {});
+    }).catch(function () { failures += 1; }).then(tick);
+  }
+
+  fit();
+  var startAt = location.hash.replace('#', '');
+  show(ORDER.indexOf(startAt) >= 0 ? startAt : 'stats', true);
+  tick(); refresh();
+  setInterval(refresh, 30000);
+  setInterval(tick, 5000);
+  // A fresh copy of the page once a day (4 AM local) picks up new releases without anyone touching the TV.
+  setInterval(function () { var h = new Date().getHours(); if (h === 4 && Date.now() - loadedAt > 3600000 && !failures) location.reload(); }, 600000);
+  var loadedAt = Date.now();
+})();
+</script>
+</body>
+</html>
