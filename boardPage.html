@@ -105,10 +105,11 @@
   .sweep.run { animation: sweep 760ms cubic-bezier(0.16, 1, 0.3, 1) both; }
   @keyframes sweep { 0% { opacity: 0.95; transform: scaleX(0); } 55% { opacity: 0.95; transform: scaleX(1); } 100% { opacity: 0; transform: scaleX(1); } }
   .tab { transition: color 300ms ease; }
+  .tab[hidden] { display: none; }
 
   /* Stats matrix */
   .matrix { display: flex; flex-direction: column; height: 100%; }
-  .row { display: grid; grid-template-columns: 290px repeat(5, 1fr) 252px; align-items: center; flex: 1 1 0; min-height: 0; border-top: 1px solid var(--hairline); }
+  .row { display: grid; grid-template-columns: 290px repeat(var(--locs, 5), 1fr) 252px; align-items: center; flex: 1 1 0; min-height: 0; border-top: 1px solid var(--hairline); }
   .row > * { padding: 0 20px; min-width: 0; }
   .row .n { text-align: right; font-size: 32px; font-weight: 800; letter-spacing: -0.3px; white-space: nowrap; }
   .row > .lbl { font-size: 23px; font-weight: 700; color: var(--ink-2); padding-left: 0; white-space: nowrap; }
@@ -118,6 +119,7 @@
   .row.cols > div { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; padding-bottom: 10px; }
   .row.cols .logo { background: #fff; border-radius: 9px; padding: 6px 10px; display: flex; }
   .row.cols .logo img { height: 40px; width: auto; max-width: 178px; object-fit: contain; display: block; }
+  .row.cols .logo img.sq { height: 54px; }   /* a square or round mark needs more height to read */
   .row.cols b { font-size: 22px; font-weight: 800; white-space: nowrap; }
   .row.cols b span { color: var(--ink-3); font-weight: 700; }
   .row.cols .all { justify-content: flex-end; border-radius: 14px 14px 0 0; }
@@ -349,6 +351,7 @@
     HAS_DATA = true;
     TZ = d.tz || TZ; NOW_MIN = d.nowMin || 0; DAY_LABEL = d.dayLabel || ''; MONTH_LABEL = d.monthLabel || ''; BOARD_NAME = d.name || '';
     LOCS = d.locations || [];
+    setHidden(d.hide || []);
     var sc = d.schedule || { visits: [], techs: [], roles: {}, demoTeams: [] };
     VISITS = sc.visits.map(function (v) { var c = {}; for (var k in v) c[k] = v[k]; c.techs = v.techs.length ? v.techs : ['Unassigned']; return c; });
     ROLE = {}; for (var n in sc.roles) ROLE[n] = sc.roles[n];
@@ -423,9 +426,9 @@
     if (!LOCS.length) { document.getElementById('screen-stats').innerHTML = '<div class="empty">' + (HAS_DATA ? 'Stats are not available right now' : '') + '</div>'; return; }
     var id = function (v) { return String(v); };
     var m = function (f) { return LOCS.map(function (l) { return l.month[f]; }); };
-    var h = '<div class="matrix">';
+    var h = '<div class="matrix" style="--locs:' + LOCS.length + '">';
     h += '<div class="row cols"><div></div>' + LOCS.map(function (l) {
-      return '<div>' + (l.logo ? '<span class="logo"><img src="' + BASE + '/' + l.logo + '" alt=""></span>' : '') +
+      return '<div>' + (l.logo ? '<span class="logo"><img src="' + BASE + '/' + l.logo + '" alt="" onload="if (this.naturalWidth < this.naturalHeight * 1.6) this.className = \'sq\'"></span>' : '') +
         (l.logo ? '' : '<b>' + l.name + ' <span>' + l.city + '</span></b>') + '</div>';
     }).join('') + '<div class="all"><b>Total</b></div></div>';
 
@@ -731,12 +734,13 @@
     h += '<div class="evs">' + EVENTS.map(function (e) {
       return '<div class="ev' + (e.miss ? ' miss' : '') + '"><time>' + e.t + '</time><b>' + e.loc + '</b>' + e.text + '</div>';
     }).join('<div class="sep"></div>') + '</div>';
-    h += '<div class="sum">' + VISITS.length + ' visits · ' + COUNTS.done + ' done · ' + COUNTS.live + ' in progress</div>';
+    if (ORDER.indexOf('schedule') >= 0) h += '<div class="sum">' + VISITS.length + ' visits · ' + COUNTS.done + ' done · ' + COUNTS.live + ' in progress</div>';
     document.getElementById('strip').innerHTML = h;
   }
 
   // ---------- Rotation, remote keys, scaling ----------
-  var ORDER = ['stats', 'schedule', 'board', 'map', 'photos'], current = 'stats', paused = false, ROTATE_MS = 40000, timer = null;
+  var ALL_SCREENS = ['stats', 'schedule', 'board', 'map', 'photos'];
+  var ORDER = ALL_SCREENS.slice(), current = 'stats', paused = false, ROTATE_MS = 40000, timer = null;
   var TITLES = { stats: ['Stats', ''], schedule: ['Team schedule', ''], photos: ['Photo feed', ''], board: ['Job board', ''], map: ['Job map', ''] };
   var SCREEN_H = 808;   // the map's clear middle area (pins and cards), centred on the stage
   var AREA_H = 1080 - 2 * 22 - 72 - 71 - 2 * 14;   // the height every other screen has between the header and the strip
@@ -772,6 +776,18 @@
   // Which screens stay drawn while they are not showing. Below 4K: all of them. At 4K a drawn screen is about
   // 33 MB of picture, and five of them (plus the map and the photos) is more than a TV gives one page, so only
   // the screen that comes next is kept ready; the others are dropped until their turn approaches.
+  // A board link can switch screens off (the data's `hide`): their tabs go and the rotation skips them.
+  function setHidden(hide) {
+    var order = ALL_SCREENS.filter(function (s) { return s === 'stats' || hide.indexOf(s) < 0; });
+    if (order.join() === ORDER.join()) return;
+    ORDER = order;
+    ALL_SCREENS.forEach(function (s) {
+      var off = ORDER.indexOf(s) < 0, el = document.getElementById('screen-' + s);
+      document.getElementById('tab-' + s).hidden = off;
+      if (off) { el.className = 'screen gone'; el.setAttribute('aria-hidden', 'true'); }
+    });
+    if (ORDER.indexOf(current) < 0 && booted) show('stats', true);
+  }
   var arrangeTimer = null, KEEP_ALL = /[?&]keep=all/.test(location.search);
   function arrange() {
     var next = ORDER[(ORDER.indexOf(current) + 1) % ORDER.length];

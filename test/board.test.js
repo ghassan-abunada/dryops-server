@@ -101,3 +101,21 @@ test('schedule: blocks, people in order of appearance, roles and standing demo t
   assert.deepStrictEqual(s.roles, { 'Colt Smith': 'pm', 'Ali Zayyad': 'owner' });
   assert.deepStrictEqual(s.demoTeams, [['Aiden Gilman', 'Jace Gilman']]);
 });
+
+test('hide: a link can switch off screens, never Stats, and junk is ignored', () => {
+  const { hiddenScreens } = require('../board');
+  assert.deepEqual(hiddenScreens({ hide: ['board', 'schedule', 'stats', 'nope'] }), ['schedule', 'board']);
+  assert.deepEqual(hiddenScreens({ hide: 'schedule' }), []);
+  assert.deepEqual(hiddenScreens(null), []);
+});
+
+test('jobs: packout and abatement stages sit on the same columns', () => {
+  const { shapeJobs } = require('../board');
+  const now = Date.parse('2026-12-08T12:00:00Z'), at = '2026-12-06T12:00:00Z';
+  const job = (status, extra) => ({ client_name: status, status, location_id: 'l', status_changed_at: at, lat: 32.8, lng: -96.8, ...extra });
+  const { board, mapJobs } = shapeJobs([job('PO in progress'), job('Waiting for Post Clearance'), job('PO Complete'), job('Pending Payments', { approved_invoice_due: 100 }), job('Lost')], () => 'AP', now);
+  const n = Object.fromEntries(board.map((c) => [c.name, c.n]));
+  assert.equal(n['In Progress'], 2); assert.equal(n['Work Complete'], 1); assert.equal(n['Pending Payment'], 1);
+  assert.equal(board.reduce((t, c) => t + c.n, 0), 4);
+  assert.equal(mapJobs.length, 2);
+});
