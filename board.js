@@ -106,18 +106,26 @@ function shapeStats(location, todayRow, monthRow) {
   };
 }
 
-// The app's Mitigation board columns that are still live work (lib/boardColumns.ts).
+// The app's board columns that are still live work (lib/boardColumns.ts). The Mitigation
+// stages come first in each column; the Contents (packout) and Abatement boards' own
+// stage names follow, so a board that mixes the three reads on the same seven columns.
 const BOARD_COLUMNS = [
-  { name: 'Leads', statuses: ['Lead', 'Initial Inspection', 'Customer Requested Hold'], staleAfter: 3 },
-  { name: 'Estimating', statuses: ['Estimate Needed', 'Pending Approval'], staleAfter: 2 },
-  { name: 'In Progress', statuses: ['Scheduled', 'Pending Results', 'Pending Abatement', 'In Progress'] },
-  { name: 'Work Complete', statuses: ['Work Complete'], staleAfter: 7 },
+  { name: 'Leads', statuses: ['Lead', 'Initial Inspection', 'Customer Requested Hold', 'Inspection'], staleAfter: 3 },
+  { name: 'Estimating', statuses: ['Estimate Needed', 'Pending Approval', 'Estimate Submitted', 'Estimate Approved', 'Pending Insurance', 'Revision Requested'], staleAfter: 2 },
+  { name: 'In Progress', statuses: ['Scheduled', 'Pending Results', 'Pending Abatement', 'In Progress', 'PO in progress', 'PB In Progress', 'Jobs In Progress', 'Waiting for Post Clearance'] },
+  { name: 'Work Complete', statuses: ['Work Complete', 'PO Complete', 'PB complete'], staleAfter: 7 },
   { name: 'Invoice Created', statuses: ['Invoice Created'] },
-  { name: 'Invoiced', statuses: ['Invoiced'], money: true },
-  { name: 'Pending Payment', statuses: ['Pending Payment'], money: true },
+  { name: 'Invoiced', statuses: ['Invoiced', 'In storage'], money: true },
+  { name: 'Pending Payment', statuses: ['Pending Payment', 'Pending Payments', 'Payment Plan'], money: true },
 ];
+// Screens a board link may switch off in its config (`hide`). A link that hides all of them hides none.
+const SCREENS = ['stats', 'schedule', 'board', 'map', 'photos'];
+function hiddenScreens(cfg) {
+  const hide = Array.isArray(cfg && cfg.hide) ? SCREENS.filter((s) => cfg.hide.includes(s)) : [];
+  return hide.length < SCREENS.length ? hide : [];
+}
 const LIVE_STATUSES = BOARD_COLUMNS.flatMap((c) => c.statuses);
-const CLOSED_STATUSES = ['Paid & Closed', 'Not Sold', 'Non-Opportunity', 'Attorney'];
+const CLOSED_STATUSES = ['Paid & Closed', 'Paid and Closed', 'Not Sold', 'Non-Opportunity', 'Attorney', 'Lost', 'Lost Sales'];
 
 function daysInStatus(job, now) {
   const since = job.status_changed_at || job.jn_updated || job.jn_created;
@@ -250,8 +258,10 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
 
   function jobs(link, b) {
     return cached(`jobs:${link.id}`, TTL.jobs, async () => {
-      if (!b.mitIds.length) return { board: [], mapJobs: [] };
-      const rows = (await sbGet(`jobs?location_id=in.(${b.mitIds.map(enc).join(',')})&or=(is_active.is.null,is_active.eq.true)&status=in.(${enc(inList(LIVE_STATUSES))})`
+      // Mitigation locations only, unless the link asks for every location's jobs (config.jobs = 'all').
+      const ids = (link.config || {}).jobs === 'all' ? link.location_ids : b.mitIds;
+      if (!ids.length) return { board: [], mapJobs: [] };
+      const rows = (await sbGet(`jobs?location_id=in.(${ids.map(enc).join(',')})&or=(is_active.is.null,is_active.eq.true)&status=in.(${enc(inList(LIVE_STATUSES))})`
         + '&select=id,client_name,name,status,location_id,status_changed_at,jn_updated,jn_created,approved_invoice_due,lat,lng&limit=1000')) || [];
       return shapeJobs(rows, b.tagOf, clock().getTime());
     });
@@ -304,13 +314,14 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
   async function data(link) {
     const b = await base(link), now = clock(), c = localClock(now, b.tz);
     const part = (p, fallback) => p.catch((err) => { log('[board] section failed', err.message); return fallback; });
+    const hide = hiddenScreens(link.config);
     const [st, sc, jb, ev, ph] = await Promise.all([
-      part(stats(link, b, c), null), part(schedule(link, b, c), null), part(jobs(link, b), null), part(calls(link, b), []), part(photos(link, b, c), null),
+      hide.includes('stats') ? Promise.resolve(null) : part(stats(link, b, c), null), hide.includes('schedule') ? Promise.resolve(null) : part(schedule(link, b, c), null), part(jobs(link, b), null), part(calls(link, b), []), part(photos(link, b, c), null),
     ]);
     const cfg = link.config || {};
     return {
       name: link.name, tz: b.tz, now: now.toISOString(), nowMin: c.min, dayLabel: c.dayLabel, monthLabel: c.monthLabel,
-      locations: st,
+      locations: st, hide,
       schedule: sc && { visits: sc.visits, techs: sc.techs, roles: sc.roles, demoTeams: sc.demoTeams },
       board: jb && jb.board, mapJobs: jb && jb.mapJobs,
       office: cfg.office && cfg.office.lat != null ? cfg.office : null,
@@ -391,4 +402,4 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
   return { mount, loadLink, data };
 }
 
-module.exports = { createBoard, shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule, BOARD_COLUMNS };
+module.exports = { createBoard, shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule, BOARD_COLUMNS, hiddenScreens };
