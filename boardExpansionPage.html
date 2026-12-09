@@ -140,6 +140,16 @@
   .detail .text { border-top: 1px solid var(--hairline); padding-top: 18px; flex: none; }
   .detail .text small { display: block; font-size: 19px; font-weight: 700; color: var(--ink-3); margin-bottom: 8px; }
   .detail .text p { margin: 0; font-size: 24px; font-weight: 600; line-height: 1.38; color: var(--ink); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 14; overflow: hidden; }
+  /* Photo browsing with the remote: six even tiles a page, then one photo large. */
+  .pwall.pick { grid-template-rows: auto 1fr 1fr 1fr; }
+  .pwall.pick .ph:nth-of-type(1) { grid-column: auto; }
+  .ph.focus::after { content: ''; position: absolute; inset: 0; border: 4px solid var(--accent); border-radius: inherit; z-index: 3; pointer-events: none; }
+  .viewer { grid-column: 1 / -1; position: relative; border-radius: 14px; overflow: hidden; background: var(--raised); animation: open 320ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+  .viewer img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+  .viewer .cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 60px 30px 22px; background: linear-gradient(to top, rgba(0,0,0,0.88), rgba(0,0,0,0)); display: flex; align-items: flex-end; justify-content: space-between; gap: 30px; }
+  .viewer .cap h2 { margin: 0; font-size: 34px; font-weight: 800; letter-spacing: -0.5px; }
+  .viewer .cap p { margin: 4px 0 0; font-size: 23px; font-weight: 700; color: var(--ink-2); }
+  .viewer .cap b { font-size: 26px; font-weight: 800; white-space: nowrap; }
   .quiet { padding: 26px 0; font-size: 22px; font-weight: 600; color: var(--ink-3); }
   .pwall { display: grid; grid-template-rows: auto 1.55fr 1fr 1fr; grid-template-columns: 1fr 1fr; gap: 12px; }
   .pwall .colh { grid-column: 1 / -1; }
@@ -266,12 +276,19 @@
     var missed = t.missed ? ' · <b class="bad">' + t.missed + ' missed</b>' : '';
     var ph = l.photos || { list: [], total: 0, people: 0 }, opened = null;
     if (OPEN && FOCUS && l[FOCUS.col]) { var oi = focusIndex(l[FOCUS.col]); opened = oi >= 0 ? l[FOCUS.col][oi] : null; }
+    var pat = FOCUS && FOCUS.col === 'photos' ? focusIndex(ph.list) : -1, PAGE = 6;
+    var tiles = pat < 0 ? ph.list.slice(0, 5) : ph.list.slice(Math.floor(pat / PAGE) * PAGE, Math.floor(pat / PAGE) * PAGE + PAGE);
+    var bandHtml = '<div class="band rise"><div class="who">' + logo(l) + '<div><h1>' + esc(l.brand) + '</h1><p>' + esc(l.city || l.tab) + ' · ' + esc(DATA.monthLabel) + '</p></div></div><div class="figs">' + figs + '</div></div>';
+    if (OPEN && pat >= 0) {                                   // one photo, large, in place of the three columns
+      var big = ph.list[pat];
+      return bandHtml + '<div class="viewer"><img src="' + BASE + '/photo/' + encodeURIComponent(big.id) + '?l=1" alt=""><div class="cap"><div><h2>' + esc(big.who) + '</h2><p>' + esc(big.by) + ' · ' + esc(when(big.at, big.t)) + '</p></div><b>' + (pat + 1) + ' of ' + ph.list.length + '</b></div></div>';
+    }
     return '<div class="band rise"><div class="who">' + logo(l) + '<div><h1>' + esc(l.brand) + '</h1><p>' + esc(l.city || l.tab) + ' · ' + esc(DATA.monthLabel) + '</p></div></div><div class="figs">' + figs + '</div></div>' +
       '<div class="feed rise" style="--i:1">' + feedHtml(l, 'leads', 'Leads', (t.leads || 0) + ' today' + (t.calls != null ? ' · ' + t.calls + ' calls' + missed : ''), 'No new leads in the last week') + '</div>' +
       '<div class="feed rise" style="--i:2">' + feedHtml(l, 'activity', 'Activity', 'DryOps and JobNimbus', 'Nothing in the last three days') + '</div>' +
-      (opened ? detailHtml(opened) : '<div class="pwall rise" style="--i:3"><div class="colh">Photos<span>' + (ph.total ? ph.total + ' today · ' + ph.people + (ph.people === 1 ? ' person' : ' people') : 'today') + '</span></div>' +
-      (ph.list.length ? ph.list.slice(0, 5).map(function (p) {
-        return '<figure class="ph"><img src="' + BASE + '/photo/' + encodeURIComponent(p.id) + '" alt="" loading="eager"><span class="t">' + esc(when(p.at, p.t)) + '</span><figcaption>' + esc(p.who) + '<small>' + esc(p.by) + '</small></figcaption></figure>';
+      (opened && pat < 0 ? detailHtml(opened) : '<div class="pwall rise' + (pat >= 0 ? ' pick' : '') + '" style="--i:3"><div class="colh">Photos<span>' + (pat >= 0 ? (pat + 1) + ' of ' + ph.list.length : ph.total ? ph.total + ' today · ' + ph.people + (ph.people === 1 ? ' person' : ' people') : 'today') + '</span></div>' +
+      (ph.list.length ? tiles.map(function (p) {
+        return '<figure class="ph' + (pat >= 0 && p.id === ph.list[pat].id ? ' focus' : '') + '"><img src="' + BASE + '/photo/' + encodeURIComponent(p.id) + '" alt="" loading="eager"><span class="t">' + esc(when(p.at, p.t)) + '</span><figcaption>' + esc(p.who) + '<small>' + esc(p.by) + '</small></figcaption></figure>';
       }).join('') : '<div class="quiet">No photos yet today</div>') + '</div>');
   }
 
@@ -329,7 +346,7 @@
     document.getElementById('paused').className = 'paused' + (paused && !FOCUS ? ' on' : '');
     var hint = document.getElementById('hint');
     hint.className = 'hint' + (FOCUS ? ' on' : '');
-    hint.innerHTML = !FOCUS ? '' : FOCUS.col === 'all' ? '<b>OK</b> open location · <b>Back</b> done' : OPEN ? '<b>Up / Down</b> next · <b>Back</b> close' : '<b>OK</b> view more · <b>Left / Right</b> switch list · <b>Back</b> done';
+    hint.innerHTML = !FOCUS ? '' : FOCUS.col === 'all' ? '<b>OK</b> open location · <b>Back</b> done' : FOCUS.col === 'photos' ? (OPEN ? '<b>Left / Right</b> next photo · <b>Back</b> close' : '<b>OK</b> view photo · <b>Arrows</b> browse · <b>Back</b> done') : OPEN ? '<b>Up / Down</b> next · <b>Back</b> close' : '<b>OK</b> view more · <b>Left / Right</b> switch list · <b>Back</b> done';
     if (paused || FOCUS || !DATA || count() < 2) return;
     var bar = document.querySelector('.tab[aria-selected="true"] i b');
     if (bar) { void bar.offsetWidth; bar.style.transition = 'transform ' + ROTATE_MS + 'ms linear'; bar.style.transform = 'scaleX(1)'; }
@@ -351,7 +368,7 @@
   // The remote. With nothing selected: left / right change tab, down steps into the lists, OK pauses.
   // Inside a list: up / down move the selection, left / right switch between Leads and Activity, OK opens the
   // row in the panel on the right, Back closes it, then leaves the list, then returns to All locations.
-  function lists() { var l = LOCS[current - 1] || {}; return { leads: l.leads || [], activity: l.activity || [] }; }
+  function lists() { var l = LOCS[current - 1] || {}; return { leads: l.leads || [], activity: l.activity || [], photos: (l.photos && l.photos.list) || [] }; }
   function setFocus(col, i) {
     if (col === 'all') { FOCUS = { col: 'all', i: Math.max(0, Math.min(i, LOCS.length - 1)) }; }
     else { var list = lists()[col]; if (!list.length) return false; i = Math.max(0, Math.min(i, list.length - 1)); FOCUS = { col: col, i: i, id: list[i].id }; }
@@ -365,7 +382,7 @@
       if (key === 'ArrowRight') return show(current + 1, 1);
       if (key === 'ArrowLeft') return show(current - 1, -1);
       if (key === 'ArrowUp') return show(0, -1);
-      if (key === 'ArrowDown') { if (current === 0) return setFocus('all', 0); return setFocus('leads', 0) || setFocus('activity', 0); }
+      if (key === 'ArrowDown') { if (current === 0) return setFocus('all', 0); return setFocus('leads', 0) || setFocus('activity', 0) || setFocus('photos', 0); }
       if (key === 'Enter') { paused = !paused; return restart(); }
       return;
     }
@@ -377,6 +394,22 @@
       return;
     }
     var at = focusIndex(lists()[FOCUS.col]);
+    if (FOCUS.col === 'photos') {
+      var n = lists().photos.length;
+      if (OPEN) {                                              // one photo large: left / right walk through them
+        if (key === 'ArrowRight') return setFocus('photos', (at + 1) % n);
+        if (key === 'ArrowLeft') return setFocus('photos', (at - 1 + n) % n);
+        if (key === 'Enter') { OPEN = false; touch(); paint(1, false); restart(); }
+        return;
+      }
+      if (key === 'ArrowRight') return at + 1 < n ? setFocus('photos', at + 1) : undefined;
+      if (key === 'ArrowLeft') return at % 2 === 1 ? setFocus('photos', at - 1) : (setFocus('activity', 0) || setFocus('leads', 0));
+      if (key === 'ArrowDown') return at + 1 < n ? setFocus('photos', Math.min(at + 2, n - 1)) : undefined;
+      if (key === 'ArrowUp') return at < 2 ? clearFocus() : setFocus('photos', at - 2);
+      if (key === 'Enter') { OPEN = true; touch(); paint(1, false); restart(); }
+      return;
+    }
+    if (key === 'ArrowRight' && FOCUS.col === 'activity' && !OPEN) { setFocus('photos', 0); return; }
     if (key === 'ArrowDown') return setFocus(FOCUS.col, at + 1);
     if (key === 'ArrowUp') { if (at <= 0) return OPEN ? undefined : clearFocus(); return setFocus(FOCUS.col, at - 1); }
     if (key === 'ArrowRight' || key === 'ArrowLeft') { var other = FOCUS.col === 'leads' ? 'activity' : 'leads'; if ((key === 'ArrowRight') === (FOCUS.col === 'leads')) setFocus(other, Math.min(at, VISIBLE - 1)); return; }
@@ -416,7 +449,13 @@
       current = at >= 0 ? at + 1 : 0;
     }
     if (first || tabsBefore !== LOCS.map(function (l) { return l.id + l.tab; }).join()) document.getElementById('tabs').innerHTML = tabsHtml();
-    if (first) { paint(1, false); return; }
+    if (first) {
+      paint(1, false);
+      // Checking aid: ?still&keys=D,R,E plays remote keys (U D L R, E = OK, B = Back) once the board is drawn.
+      var keys = STILL && /[?&]keys=([A-Z,]+)/.exec(location.search);
+      if (keys) keys[1].split(',').forEach(function (k) { if (k === 'B') window.boardBack(); else move({ U: 'ArrowUp', D: 'ArrowDown', L: 'ArrowLeft', R: 'ArrowRight', E: 'Enter' }[k]); });
+      return;
+    }
     if (signature(current) !== drawn) paint(1, false);      // same tab, new facts: redraw in place; only the new rows move
   }
   function refresh() {
