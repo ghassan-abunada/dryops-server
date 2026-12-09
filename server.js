@@ -7709,9 +7709,12 @@ board.mount(app);
 
 // ── JobNimbus activity + attachment webhooks ──────────────────────────────────
 // POST /webhooks/jobnimbus/activities and /attachments (automations "When an Activity / Attachment is Created or
-// Modified", same secret gate as the jobs webhook). Nothing is stored: a note, an invoice or estimate being created,
-// or a photo tells the wall boards to reload that section now instead of on their timer. The first deliveries after
-// a boot log their field names, so the payload shape can be read from the logs.
+// Modified", same secret gate as the jobs webhook). A note, an invoice or estimate being created, or a photo tells
+// the wall boards to reload that section now instead of on their timer. Every activity is also kept in
+// jn_activities (supabase_jn_activities.sql): the answer goes back first and the row is written after it, so a slow
+// or failed write never makes JobNimbus retry. The first deliveries after a boot log their field names.
+const { jnActivityRow } = require('./jnActivities');
+let jnActivityErrors = 0;
 const jnNudgeSeen = { activity: 0, attachment: 0 };
 const jnNudge = (kind) => (req, res) => {
   if (!webhookTokenOk(req)) return res.status(401).json({ error: 'unauthorized' });
@@ -7720,7 +7723,14 @@ const jnNudge = (kind) => (req, res) => {
   if (jnNudgeSeen[kind] < 5) { jnNudgeSeen[kind] += 1; console.log(`[jn-webhook:${kind}] shape`, rec.record_type_name || rec.type || '', 'keys=', Object.keys(rec).slice(0, 50).join(',')); }
   const { boardCares } = require('./board');
   const cares = boardCares(kind, rec);
-  return res.status(200).json({ ok: true, refreshed: cares ? board.nudge(kind) : 0 });
+  res.status(200).json({ ok: true, refreshed: cares ? board.nudge(kind) : 0 });
+  if (kind !== 'activity') return undefined;
+  const row = jnActivityRow(rec);
+  if (!row) return undefined;
+  return upsertRow('jn_activities', row).catch((err) => {
+    jnActivityErrors += 1;
+    if (jnActivityErrors <= 5 || jnActivityErrors % 500 === 0) console.error('[jn-webhook:activity] store failed', jnActivityErrors, err.message);
+  });
 };
 app.post('/webhooks/jobnimbus/activities', jnNudge('activity'));
 app.post('/webhooks/jobnimbus/attachments', jnNudge('attachment'));
