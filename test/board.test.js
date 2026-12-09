@@ -156,6 +156,12 @@ test('expansion: lead feed is newest first and says what became of each lead', (
   assert.equal(rows[1].title, 'Okafor');
   assert.equal(rows[2].title, '(512) 555-0147');
   assert.deepEqual(rows[2].parts[1], ['missed, left a voicemail', 'miss']);
+  const { callLength } = require('../board');
+  assert.deepEqual([45, 200, 3900, 0].map(callLength), ['45 sec', '3 min', '1 h 5 min', '']);
+  const onLine = shapeLeadFeed({ calls: [{ id: 6, start_time: now.toISOString(), answered: false, source: 'Google Local Services Ads', customer_name: 'A B', tracking_phone_number: '+15124026347' }], lines: new Map([['5124026347', 'A1 Restoration-Austin']]) }, 'America/Chicago', now)[0];
+  assert.deepEqual(onLine.parts, ['Google LSA', ['missed', 'miss']]);
+  assert.deepEqual(onLine.more.find((m) => m[0] === 'Called'), ['Called', 'A1 Restoration-Austin · (512) 402-6347']);
+  assert.deepEqual(shapeLeadFeed({ calls: [{ id: 5, start_time: now.toISOString(), answered: true, duration: 200, source: 'Google Local Services Ads', customer_name: 'A B' }] }, 'America/Chicago', now)[0].parts, ['Google LSA', ['answered', 'lead'], '3 min']);
 });
 
 test('expansion: notes take at most half the activity feed while other things happened', () => {
@@ -164,10 +170,11 @@ test('expansion: notes take at most half the activity feed while other things ha
   const payments = Array.from({ length: 6 }, (_, i) => ({ id: i, jn_created: new Date(now - 3600e3 - i * 60000).toISOString(), amount: 4280, job_id: 'j' }));
   const mixed = shapeActivityFeed({ notes, payments }, () => 'Bennett', 'America/Chicago', now);
   const moved = shapeActivityFeed({ moves: [{ id: 1, changed_at: now.toISOString(), old_status: 'Lead', new_status: 'In Progress', job: 'Okafor' }], docs: [{ id: 'x', at: now.toISOString(), what: 'Invoice created', job: 'Okafor', by: 'Tina Ray' }] }, () => '', 'America/Chicago', now);
-  assert.deepEqual(moved.map((r) => [r.title, r.parts[0]]).sort(), [['Invoice created on Okafor', 'by Tina'], ['Okafor → In Progress', 'was Lead']]);
-  assert.equal(mixed.filter((r) => r.kind === 'note').length, 4);
+  assert.deepEqual(moved.map((r) => [r.title, r.parts[0]]).sort(), [['Invoice created on Okafor', 'by Tina'], ['Okafor', 'Lead → ']]);
+  assert.equal(mixed.filter((r) => r.kind === 'note').length, 12);
+  assert.equal(shapeActivityFeed({ notes, payments }, () => 'Bennett', 'America/Chicago', now, 8).filter((r) => r.kind === 'note').length, 4);
   assert.equal(mixed.find((r) => r.kind === 'pay').title, '$4,280 received');
-  assert.equal(shapeActivityFeed({ notes }, () => '', 'America/Chicago', now).length, 8);
+  assert.equal(shapeActivityFeed({ notes }, () => '', 'America/Chicago', now, 8).length, 8);
 });
 
 test('expansion: Google standing leads with the profile that has the most reviews', () => {
@@ -192,4 +199,15 @@ test('webhooks: only news a board shows makes it reload', () => {
   assert.equal(boardCares('attachment', { record_type_name: 'Photo' }), true);
   assert.equal(boardCares('attachment', { content_type: 'application/pdf', filename: 'estimate.pdf' }), false);
   assert.equal(boardCares('attachment', { filename: 'IMG_2041.JPG' }), true);
+});
+
+test('expansion: notes DryOps wrote are said in plain words', () => {
+  const { ownNote } = require('../board');
+  assert.deepEqual(ownNote({ by: 'DryOps', job: 'Jeremy Garnett', text: 'WYH - Jared Lovell Call: Mon 12/7' }), { kind: 'wash', tone: 'wash', title: 'Jared washed their hands', parts: ['Jeremy Garnett'] });
+  const one = shapeActivityFeed({ notes: [{ id: 1, at: new Date().toISOString(), job: 'J', by: 'Tina Ray', text: 'short', full: 'line one\nline two' }] }, () => '', 'America/Chicago', new Date())[0];
+  assert.deepEqual([one.more, one.body], [[['Job', 'J'], ['Written by', 'Tina Ray']], 'line one line two']);
+  assert.equal(ownNote({ by: 'DryOps', job: 'J', text: 'Created automatically from Asbestos Testing work order #12' }).title, 'Created from an Asbestos Testing work order');
+  assert.equal(ownNote({ by: 'DryOps', job: 'J', text: 'Testing job created: X (HOU-TST)' }).title, 'Testing job created');
+  assert.equal(ownNote({ by: 'Tina Ray', job: 'J', text: 'WYH - not ours' }), null);
+  assert.equal(shapeActivityFeed({ notes: [{ id: 2, at: new Date().toISOString(), job: 'J', by: 'A B', text: 'x', full: 'schedule&nbsp;the job &amp; call<br>back' }] }, () => '', 'America/Chicago', new Date())[0].body, 'schedule the job & call back');
 });
