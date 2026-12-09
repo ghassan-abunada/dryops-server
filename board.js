@@ -473,7 +473,7 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
       all.forEach(({ f, job }) => {
         const p = per.get(job.location_id) || per.set(job.location_id, { total: 0, people: new Set(), list: [] }).get(job.location_id);
         p.total += 1; p.people.add(f.created_by_name || '?');
-        if (p.list.length < 6) p.list.push({ id: f.jnid, at: new Date(f.date_created * 1000).toISOString(), t: timeLabel(new Date(f.date_created * 1000), b.tz), by: String(f.created_by_name || 'Team member').replace(/\s*\(.*?\)\s*/g, ' ').trim(), who: cleanName(job.client_name, job.name) });
+        if (p.list.length < 24) p.list.push({ id: f.jnid, at: new Date(f.date_created * 1000).toISOString(), t: timeLabel(new Date(f.date_created * 1000), b.tz), by: String(f.created_by_name || 'Team member').replace(/\s*\(.*?\)\s*/g, ' ').trim(), who: cleanName(job.client_name, job.name) });
       });
       const shown = new Set(list.map((p) => p.id));
       per.forEach((p) => p.list.forEach((x) => shown.add(x.id)));
