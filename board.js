@@ -134,7 +134,18 @@ function daysInStatus(job, now) {
 }
 
 // jobs → the job board (longest in status first, top `top` cards per column) and the map's In Progress jobs.
-function shapeJobs(jobs, tagOf, now, top = 8) {
+// A link's own map stages (config.map_stages: [{ label, statuses, color }]): which stages get a pin and
+// what colour each is. Without them the map shows the In Progress column, grey for Pending Abatement.
+function mapStages(cfg) {
+  const list = Array.isArray(cfg && cfg.map_stages) ? cfg.map_stages : [];
+  return list.filter((s) => s && typeof s.label === 'string' && Array.isArray(s.statuses) && s.statuses.length)
+    .slice(0, 8).map((s) => ({
+      label: s.label.slice(0, 40), statuses: s.statuses.map(String),
+      color: /^#[0-9a-fA-F]{6}$/.test(String(s.color || '')) ? s.color : '#2A8FD3',
+    }));
+}
+
+function shapeJobs(jobs, tagOf, now, top = 8, stages = []) {
   const board = BOARD_COLUMNS.map((col) => {
     const mine = jobs.filter((j) => col.statuses.includes(j.status))
       .map((j) => ({ j, days: daysInStatus(j, now) }))
@@ -149,10 +160,13 @@ function shapeJobs(jobs, tagOf, now, top = 8) {
     return out;
   });
   const inProgress = BOARD_COLUMNS[2].statuses;
-  const mapJobs = jobs.filter((j) => inProgress.includes(j.status) && j.lat != null && j.lng != null)
+  const stageOf = (j) => stages.findIndex((s) => s.statuses.includes(j.status));
+  const onMap = stages.length ? (j) => stageOf(j) >= 0 : (j) => inProgress.includes(j.status);
+  const mark = stages.length ? stageOf : (j) => (j.status === 'Pending Abatement' ? 1 : 0);
+  const mapJobs = jobs.filter((j) => onMap(j) && j.lat != null && j.lng != null)
     .map((j) => ({ j, days: daysInStatus(j, now) }))
     .sort((a, b) => b.days - a.days)
-    .map(({ j, days }) => [cleanName(j.client_name, j.name), tagOf(j.location_id), days, Number(j.lat), Number(j.lng), j.status === 'Pending Abatement' ? 1 : 0]);
+    .map(({ j, days }) => [cleanName(j.client_name, j.name), tagOf(j.location_id), days, Number(j.lat), Number(j.lng), mark(j)]);
   return { board, mapJobs };
 }
 
@@ -263,7 +277,7 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
       if (!ids.length) return { board: [], mapJobs: [] };
       const rows = (await sbGet(`jobs?location_id=in.(${ids.map(enc).join(',')})&or=(is_active.is.null,is_active.eq.true)&status=in.(${enc(inList(LIVE_STATUSES))})`
         + '&select=id,client_name,name,status,location_id,status_changed_at,jn_updated,jn_created,approved_invoice_due,lat,lng&limit=1000')) || [];
-      return shapeJobs(rows, b.tagOf, clock().getTime());
+      return shapeJobs(rows, b.tagOf, clock().getTime(), 8, mapStages(link.config));
     });
   }
 
@@ -324,6 +338,7 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
       locations: st, hide,
       schedule: sc && { visits: sc.visits, techs: sc.techs, roles: sc.roles, demoTeams: sc.demoTeams },
       board: jb && jb.board, mapJobs: jb && jb.mapJobs,
+      mapStages: mapStages(cfg).map((s) => ({ label: s.label, color: s.color })),
       office: cfg.office && cfg.office.lat != null ? cfg.office : null,
       map: /^[a-z0-9-]{1,24}$/.test(String(cfg.map || '')) ? cfg.map : null,
       events: ev,
@@ -402,4 +417,4 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
   return { mount, loadLink, data };
 }
 
-module.exports = { createBoard, shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule, BOARD_COLUMNS, hiddenScreens };
+module.exports = { createBoard, shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule, BOARD_COLUMNS, hiddenScreens, mapStages };

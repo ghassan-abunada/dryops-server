@@ -120,3 +120,13 @@ test('jobs: packout and abatement stages sit on the same columns', () => {
   assert.equal(board.reduce((t, c) => t + c.n, 0), 4);
   assert.equal(mapJobs.length, 2);
 });
+
+test('map stages: a link picks which stages get a pin and each pin carries its stage', () => {
+  const { shapeJobs, mapStages } = require('../board');
+  const stages = mapStages({ map_stages: [{ label: 'Packout in progress', statuses: ['PO in progress'], color: '#123456' }, { label: 'In storage', statuses: ['In storage'], color: 'red' }, { label: 'bad' }] });
+  assert.deepEqual(stages.map((s) => s.color), ['#123456', '#2A8FD3']);
+  const job = (status) => ({ client_name: status, status, location_id: 'l', status_changed_at: '2026-12-06T12:00:00Z', lat: 32.8, lng: -96.8 });
+  const { mapJobs } = shapeJobs([job('In storage'), job('PO in progress'), job('In Progress')], () => 'AP', Date.parse('2026-12-08T12:00:00Z'), 8, stages);
+  assert.deepEqual(mapJobs.map((j) => [j[0], j[5]]).sort(), [['In storage', 1], ['PO in progress', 0]]);
+  assert.deepEqual(mapStages(null), []);
+});
