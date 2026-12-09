@@ -175,7 +175,9 @@ function shapeJobs(jobs, tagOf, now, top = 8, stages = []) {
 const phoneLabel = (n) => { const d = String(n || '').replace(/\D/g, '').slice(-10); return d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : 'Unknown caller'; };
 const personLabel = (name, phone) => { const n = String(name || '').trim(); return n && !/^(unknown|wireless caller|anonymous|unavailable|no id|google local services|toll free)/i.test(n) && !/^[\d\s()+-]+$/.test(n) ? n.replace(/\s*,\s*/g, ', ').replace(/\b([A-Z])([A-Z]+)\b/g, (m, a, b) => a + b.toLowerCase()) : phoneLabel(phone); };
 const firstName = (n) => String(n || '').trim().split(/\s+/)[0] || '';
-const clip = (t, n) => { const x = String(t || '').replace(/\s+/g, ' ').trim(); return x.length > n ? `${x.slice(0, n - 1).trimEnd()}…` : x; };
+// JobNimbus notes carry a few HTML entities and tags from its editor.
+const plain = (t) => String(t || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#0?39;|&apos;/gi, "'");
+const clip = (t, n) => { const x = plain(t).replace(/\s+/g, ' ').trim(); return x.length > n ? `${x.slice(0, n - 1).trimEnd()}…` : x; };
 const money = (v) => `$${Math.round(num(v)).toLocaleString('en-US')}`;
 // CallRail's source names → what a manager calls them.
 function sourceLabel(source) {
@@ -194,13 +196,28 @@ const tabLabel = (name) => { const s = shortLocation(name); return s.city || Str
 // A call or text thread Google Local Services sent (CallRail names the texter "Google Local Services" when it hides the number).
 const isLsa = (x) => /local services/i.test(`${x.source || ''} ${x.customer_name || ''}`);
 
+// How long a call ran: "45 sec", "3 min", "1 h 5 min". Empty when the length is unknown.
+function callLength(seconds) {
+  const sec = Math.round(num(seconds));
+  if (sec <= 0) return '';
+  if (sec < 60) return `${sec} sec`;
+  const min = Math.round(sec / 60);
+  return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${min % 60} min`;
+}
+
 // The lead feed: every Google LSA call and text, other first-time callers and new text threads, and jobs created
 // with no call behind them. Newest first.
-function shapeLeadFeed({ calls = [], threads = [], jobs = [] }, tz, now, top = 8) {
+function shapeLeadFeed({ calls = [], threads = [], jobs = [], lines = new Map() }, tz, now, top = 24) {
   const rows = [];
+  // The tracking number a call or text came in on, by the name it has in Call Tracking. Shown when the row is opened.
+  const digits = (n) => String(n || '').replace(/\D/g, '').slice(-10);
+  const line = (n) => { const label = lines.get(digits(n)); return label ? { full: label } : null; };
   calls.forEach((c) => rows.push({
     id: `c${c.id}`, at: new Date(c.start_time), kind: 'call', tone: c.answered ? 'lead' : 'miss', title: personLabel(c.customer_name, c.customer_phone_number),
-    parts: [sourceLabel(c.source), c.answered ? ['answered', 'lead'] : [c.voicemail ? 'missed, left a voicemail' : 'missed', 'miss']],
+    parts: [sourceLabel(c.source), c.answered ? ['answered', 'lead'] : [c.voicemail ? 'missed, left a voicemail' : 'missed', 'miss'], c.answered ? callLength(c.duration) : null].filter(Boolean),
+    more: [['Phone', phoneLabel(c.customer_phone_number)], ['Called', line(c.tracking_phone_number) ? `${line(c.tracking_phone_number).full} · ${phoneLabel(c.tracking_phone_number)}` : (digits(c.tracking_phone_number) ? phoneLabel(c.tracking_phone_number) : null)], ['Source', sourceLabel(c.source)], ['Call', c.answered ? `Answered${callLength(c.duration) ? `, ${callLength(c.duration)}` : ''}` : (c.voicemail ? 'Missed, left a voicemail' : 'Missed')],
+      [c.first_call ? 'Caller' : null, 'First time calling'], [(c.tags || []).length ? 'Tags' : null, (c.tags || []).map((t) => (t && t.name) || t).join(', ')]],
+    body: c.call_summary, bodyLabel: 'CallRail summary',
   }));
   threads.forEach((t) => {
     const again = t.last_inbound_at && t.last_inbound_at !== t.first_inbound_at;      // a thread that wrote in again shows at its latest text
@@ -211,32 +228,49 @@ function shapeLeadFeed({ calls = [], threads = [], jobs = [] }, tz, now, top = 8
     rows.push({
       id: `t${t.id}:${again ? t.last_inbound_at : ''}`, at: new Date(again ? t.last_inbound_at : t.first_inbound_at), kind: 'text', tone: 'text', title: personLabel(t.customer_name, t.customer_phone_number),
       parts: [`${sourceLabel(isLsa(t) ? 'Google Local Services Ads' : t.source)} text`, state],
+      more: [['Phone', phoneLabel(t.customer_phone_number)], ['Texted', line(t.tracking_phone_norm || t.tracking_phone_number) ? `${line(t.tracking_phone_norm || t.tracking_phone_number).full} · ${phoneLabel(t.tracking_phone_norm || t.tracking_phone_number)}` : null], ['Source', sourceLabel(isLsa(t) ? 'Google Local Services Ads' : t.source)], ['Reply', state[0]]],
+      body: t.last_preview, bodyLabel: t.last_direction === 'inbound' ? 'Their last text' : 'Our last text',
     });
   });
   jobs.forEach((j) => rows.push({
     id: `j${j.id}`, at: new Date(j.jn_created), kind: 'job', tone: 'lead', title: cleanName(j.client_name, j.name),
     parts: ['New job', j.lead_type || 'No lead type', j.jn_source_name && j.jn_source_name !== j.lead_type ? j.jn_source_name : null].filter(Boolean),
+    more: [['Stage', j.status], ['Lead type', j.lead_type], ['Source', j.jn_source_name], ['Sales rep', j.sales_rep], ['Address', j.address], ['Insurance', j.insurance_type]],
   }));
   return finishFeed(rows, tz, now, top);
 }
 
+// Notes DryOps itself writes into JobNimbus say what happened in a house format ("WYH - Jared Lovell …"). The board
+// says the same thing in plain words instead of quoting the note. Null = not one of ours, or a kind with no short form.
+function ownNote(n) {
+  if (!/^dryops$/i.test(String(n.by || '').trim())) return null;
+  const text = String(n.text || '');
+  let m = /^WYH - (\S+)/.exec(text);
+  if (m) return { kind: 'wash', tone: 'wash', title: `${m[1]} washed their hands`, parts: [n.job] };
+  if (/^Testing job created:/i.test(text)) return { kind: 'doc', tone: 'lead', title: 'Testing job created', parts: [n.job] };
+  m = /^Created automatically from (.+?) work order/i.exec(text);
+  if (m) return { kind: 'doc', tone: 'lead', title: `Created from ${/^[aeiou]/i.test(m[1]) ? 'an' : 'a'} ${m[1]} work order`, parts: [n.job] };
+  return { kind: 'note', tone: 'note', title: `Note on ${n.job}`, parts: [clip(text, 90)] };
+}
+
 // The activity feed: what happened on the location's jobs in DryOps and JobNimbus. Stage changes, payments,
 // invoices and estimates created, and notes. No calls or texts: those are the lead feed's.
-function shapeActivityFeed({ moves = [], payments = [], docs = [], notes = [] }, jobName, tz, now, top = 8) {
+function shapeActivityFeed({ moves = [], payments = [], docs = [], notes = [] }, jobName, tz, now, top = 24) {
   const rows = [];
-  moves.forEach((m) => rows.push({ id: `s${m.id}`, at: new Date(m.changed_at), kind: 'move', tone: 'move', title: `${m.job} → ${m.new_status}`, parts: [`was ${m.old_status}`] }));
-  payments.forEach((p) => rows.push({ id: `p${p.id}`, at: new Date(p.jn_created), kind: 'pay', tone: 'pay', title: `${money(p.amount)} received`, parts: [jobName(p.job_id) || 'Payment'] }));
-  docs.forEach((d) => rows.push({ id: `d${d.id}`, at: new Date(d.at), kind: 'doc', tone: 'lead', title: `${d.what} on ${d.job}`, parts: [d.by ? `by ${firstName(d.by)}` : 'JobNimbus'] }));
+  moves.forEach((m) => rows.push({ id: `s${m.id}`, at: new Date(m.changed_at), kind: 'move', tone: 'move', title: m.job, parts: [`${m.old_status} → `, [m.new_status, 'move']], join: '', more: [['From', m.old_status], ['To', m.new_status]] }));
+  payments.forEach((p) => rows.push({ id: `p${p.id}`, at: new Date(p.jn_created), kind: 'pay', tone: 'pay', title: `${money(p.amount)} received`, parts: [jobName(p.job_id) || 'Payment'], more: [['Job', jobName(p.job_id)], ['Amount', `$${num(p.amount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`]], body: p.note, bodyLabel: 'Payment note' }));
+  docs.forEach((d) => rows.push({ id: `d${d.id}`, at: new Date(d.at), kind: 'doc', tone: 'lead', title: `${d.what} on ${d.job}`, parts: [d.by ? `by ${firstName(d.by)}` : 'JobNimbus'], more: [['Job', d.job], ['By', d.by]] }));
   const others = rows.length, room = Math.max(Math.ceil(top / 2), top - others);
   notes.slice().sort((a, b) => new Date(b.at) - new Date(a.at)).slice(0, room)
-    .forEach((n) => rows.push({ id: `n${n.id}`, at: new Date(n.at), kind: 'note', tone: 'note', title: `Note on ${n.job}`, parts: [`${n.by ? `${firstName(n.by)}: ` : ''}${clip(n.text, 90)}`] }));
+    .forEach((n) => rows.push({ id: `n${n.id}`, at: new Date(n.at), more: [['Job', n.job], ['Written by', n.by]], body: clip(n.full || n.text, 900), bodyLabel: 'Note', ...(ownNote(n) || { kind: 'note', tone: 'note', title: `Note on ${n.job}`, parts: [`${n.by ? `${firstName(n.by)}: ` : ''}${clip(n.text, 90)}`] }) }));
   return finishFeed(rows, tz, now, top);
 }
 
 function finishFeed(rows, tz, now, top) {
   return rows.filter((r) => !Number.isNaN(r.at.getTime())).sort((a, b) => b.at - a.at).slice(0, top).map((r) => ({
     id: r.id, t: r.dayOnly ? new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'short', month: 'numeric', day: 'numeric' }).format(r.at) : timeLabel(r.at, tz, now),
-    at: r.dayOnly ? null : r.at.toISOString(), kind: r.kind, tone: r.tone, title: r.title, parts: r.parts, age: Math.max(0, Math.round((now - r.at) / 60000)),
+    at: r.dayOnly ? null : r.at.toISOString(), kind: r.kind, tone: r.tone, title: r.title, parts: r.parts, join: r.join,
+    more: (r.more || []).filter((m) => m[0] && m[1] != null && String(m[1]).trim() !== ''), body: r.body ? clip(r.body, 900) : undefined, bodyLabel: r.body ? r.bodyLabel : undefined, age: Math.max(0, Math.round((now - r.at) / 60000)),
   }));
 }
 
@@ -475,23 +509,25 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
     return cached(`feeds:${link.id}`, 45e3, async () => {
       const now = clock(), since = new Date(now - 7 * DAY).toISOString(), recent = new Date(now - 3 * DAY).toISOString();
       const soft = (p) => p.catch((err) => { log('[board] feed part failed', err.message); return []; });
-      const [calls, threads, jobs, payments, history] = await Promise.all([
+      const [calls, threads, jobs, payments, history, numbers] = await Promise.all([
         soft(sbGet(`calls?${loc(link)}&direction=eq.inbound&start_time=gte.${enc(since)}&order=start_time.desc&limit=600`
-          + '&select=id,location_id,start_time,answered,voicemail,first_call,source,customer_name,customer_phone_number,duration')),
+          + '&select=id,location_id,start_time,answered,voicemail,first_call,source,customer_name,customer_phone_number,duration,call_summary,tags,tracking_phone_number')),
         soft(sbGet(`sms_conversations?${loc(link)}&last_inbound_at=gte.${enc(since)}&order=last_inbound_at.desc&limit=300`
-          + '&select=id,location_id,customer_name,customer_phone_number,source,first_inbound_at,first_reply_at,first_reply_by_name,last_inbound_at,last_direction,last_preview')),
+          + '&select=id,location_id,customer_name,customer_phone_number,source,first_inbound_at,first_reply_at,first_reply_by_name,last_inbound_at,last_direction,last_preview,tracking_phone_norm,tracking_phone_number')),
         soft(sbGet(`jobs?${loc(link)}&jn_created=gte.${enc(since)}&callrail_call_id=is.null&or=(is_active.is.null,is_active.eq.true)&order=jn_created.desc&limit=300`
-          + '&select=id,location_id,client_name,name,jn_created,lead_type,jn_source_name')),
-        soft(sbGet(`payments?${loc(link)}&jn_created=gte.${enc(recent)}&method_id=not.eq.-1&amount=gt.0&order=jn_created.desc&limit=300&select=id,location_id,job_id,amount,jn_created`)),
+          + '&select=id,location_id,client_name,name,jn_created,lead_type,jn_source_name,status,sales_rep,address,insurance_type')),
+        soft(sbGet(`payments?${loc(link)}&jn_created=gte.${enc(recent)}&method_id=not.eq.-1&amount=gt.0&order=jn_created.desc&limit=300&select=id,location_id,job_id,amount,jn_created,note`)),
         soft(sbGet(`job_status_history?changed_at=gte.${enc(recent)}&old_status=not.is.null&jobs.${loc(link)}&order=changed_at.desc&limit=400`
           + '&select=id,old_status,new_status,changed_at,jobs!inner(location_id,client_name,name)')),
+        soft(sbGet(`location_tracking_numbers?${loc(link)}&select=phone_norm,label`)),
       ]);
+      const lines = new Map(numbers.filter((n) => n.phone_norm && n.label).map((n) => [String(n.phone_norm).slice(-10), n.label]));
       const moves = history.filter((h) => h.jobs && h.new_status && h.old_status !== h.new_status)
         .map((h) => ({ id: h.id, location_id: h.jobs.location_id, changed_at: h.changed_at, old_status: h.old_status, new_status: h.new_status, job: cleanName(h.jobs.client_name, h.jobs.name) }));
       const jobIds = [...new Set(payments.map((p) => p.job_id).filter(Boolean))];
       const named = jobIds.length ? await soft(sbGet(`jobs?id=in.(${jobIds.slice(0, 200).map(enc).join(',')})&select=id,client_name,name`)) : [];
       const names = new Map(named.map((j) => [j.id, cleanName(j.client_name, j.name)]));
-      return { calls, threads, jobs, payments, moves, recent, jobName: (id) => names.get(id) || '' };
+      return { calls, threads, jobs, payments, moves, lines, recent, jobName: (id) => names.get(id) || '' };
     });
   }
 
@@ -505,11 +541,22 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
       const filter = { must: [{ range: { date_created: { gte: since } } }, { terms: { record_type_name: Object.keys(JN_ACTIVITY) } }, { terms: { 'location.id': [...byJn.keys()].map(Number) } }] };
       const j = await jnFetch(`activities?size=400&sort_field=date_created&sort_direction=desc&filter=${enc(JSON.stringify(filter))}`);
       return ((j && (j.activity || j.activities || j.results)) || []).map((a) => {
-        const lid = byJn.get(String(a.location && a.location.id)), text = String(a.note || '').replace(/@\S+/g, ' ').replace(/\s+/g, ' ').trim();
+        const lid = byJn.get(String(a.location && a.location.id)), text = plain(a.note).replace(/@\S+/g, ' ').replace(/\s+/g, ' ').trim();
         const what = JN_ACTIVITY[a.record_type_name], job = a.primary && a.primary.type === 'job' ? a.primary : (a.related || []).find((r) => r.type === 'job');
         if (!lid || !what || !job || !job.name || (what === 'note' && !text)) return null;
-        return { id: a.jnid, location_id: lid, what, at: new Date(a.date_created * 1000).toISOString(), job: cleanName(job.name, job.name), by: String(a.created_by_name || '').replace(/\s*\(.*?\)\s*/g, ' ').trim(), text };
+        return { id: a.jnid, location_id: lid, what, at: new Date(a.date_created * 1000).toISOString(), job: cleanName(job.name, job.name), by: String(a.created_by_name || '').replace(/\s*\(.*?\)\s*/g, ' ').trim(), text, full: String(a.note || '').replace(/@\S+/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim() };
       }).filter(Boolean);
+    });
+  }
+
+  // In progress = Mitigation jobs in JobNimbus's "In Production" stage right now, except Work Complete
+  // (owner 2026-12-09): In Progress, Scheduled, Pending Results, Pending Abatement. Per location.
+  function inProduction(link) {
+    return cached(`production:${link.id}`, 60e3, async () => {
+      const rows = (await sbGet(`jobs?${loc(link)}&stage=eq.${enc('In Production')}&status=neq.${enc('Work Complete')}&record_type=eq.Mitigation&or=(is_active.is.null,is_active.eq.true)&select=location_id&limit=5000`)) || [];
+      const out = new Map();
+      rows.forEach((r) => out.set(String(r.location_id), (out.get(String(r.location_id)) || 0) + 1));
+      return out;
     });
   }
 
@@ -541,8 +588,8 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
   async function expansionData(link) {
     const b = await base(link), now = clock(), c = localClock(now, b.tz);
     const part = (p, fallback) => p.catch((err) => { log('[board] section failed', err.message); return fallback; });
-    const [st, fd, nt, gg, ph] = await Promise.all([
-      part(stats(link, b, c), null), part(feeds(link, b), null), part(notes(link, b), []), part(google(link), new Map()), part(photos(link, b, c), null),
+    const [st, fd, nt, gg, ph, ip] = await Promise.all([
+      part(stats(link, b, c), null), part(feeds(link, b), null), part(notes(link, b), []), part(google(link), new Map()), part(photos(link, b, c), null), part(inProduction(link), null),
     ]);
     const locations = b.locations.map((l) => {
       const tz = b.tz, mine = (rows) => (rows || []).filter((r) => String(r.location_id) === l.id);
@@ -550,9 +597,9 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
       const g = gg.get(l.id) || null, calls = fd ? mine(fd.calls) : [], threads = fd ? mine(fd.threads) : [], p = ph && ph.per && ph.per.get(l.id);
       const known = (t) => t.first_inbound_at !== t.last_inbound_at;
       return {
-        id: l.id, tab: tabLabel(l.name), brand: String(l.name || '').replace(/ of .+$/i, ''), city: s.city, logo: s.logo, today: s.today, month: s.month,
+        id: l.id, tab: tabLabel(l.name), brand: String(l.name || '').replace(/ of .+$/i, ''), city: s.city, logo: s.logo, today: s.today, month: s.month, inProgress: ip ? ip.get(l.id) || 0 : null,
         google: g && { name: g.name, reviews: g.reviews, rating: g.rating, answered: g.answered, top: g.top, gain: g.gain, since: g.since, profiles: g.profiles },
-        leads: shapeLeadFeed({ calls: calls.filter((x) => x.first_call || isLsa(x)), threads: threads.filter((t) => t.first_inbound_at && (!known(t) || isLsa(t))), jobs: fd ? mine(fd.jobs) : [] }, tz, now),
+        leads: shapeLeadFeed({ calls: calls.filter((x) => x.first_call || isLsa(x)), threads: threads.filter((t) => t.first_inbound_at && (!known(t) || isLsa(t))), jobs: fd ? mine(fd.jobs) : [], lines: fd ? fd.lines : undefined }, tz, now),
         activity: shapeActivityFeed({
           moves: fd ? mine(fd.moves) : [], payments: fd ? mine(fd.payments) : [],
           docs: mine(nt).filter((n) => n.what !== 'note'), notes: mine(nt).filter((n) => n.what === 'note'),
@@ -636,4 +683,4 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
   return { mount, loadLink, data, expansionData, nudge };
 }
 
-module.exports = { createBoard, shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule, BOARD_COLUMNS, hiddenScreens, mapStages, shapeLeadFeed, shapeActivityFeed, shapeGoogle, topShare, sourceLabel, tabLabel, boardCares };
+module.exports = { createBoard, shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule, BOARD_COLUMNS, hiddenScreens, mapStages, shapeLeadFeed, shapeActivityFeed, shapeGoogle, topShare, sourceLabel, tabLabel, boardCares, ownNote, callLength };
