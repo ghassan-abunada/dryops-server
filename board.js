@@ -191,7 +191,11 @@ function sourceLabel(source) {
 }
 const tabLabel = (name) => { const s = shortLocation(name); return s.city || String(name || '').replace(/\s+(Water and Fire|Restoration|Packout).*$/i, '').trim() || s.name; };
 
-// The lead feed: first-time callers, new text threads and jobs created with no call behind them. Newest first.
+// A call or text thread Google Local Services sent (CallRail names the texter "Google Local Services" when it hides the number).
+const isLsa = (x) => /local services/i.test(`${x.source || ''} ${x.customer_name || ''}`);
+
+// The lead feed: every Google LSA call and text, other first-time callers and new text threads, and jobs created
+// with no call behind them. Newest first.
 function shapeLeadFeed({ calls = [], threads = [], jobs = [] }, tz, now, top = 8) {
   const rows = [];
   calls.forEach((c) => rows.push({
@@ -199,10 +203,14 @@ function shapeLeadFeed({ calls = [], threads = [], jobs = [] }, tz, now, top = 8
     parts: [sourceLabel(c.source), c.answered ? ['answered', 'lead'] : [c.voicemail ? 'missed, left a voicemail' : 'missed', 'miss']],
   }));
   threads.forEach((t) => {
+    const again = t.last_inbound_at && t.last_inbound_at !== t.first_inbound_at;      // a thread that wrote in again shows at its latest text
     const mins = t.first_reply_at ? Math.max(1, Math.round((new Date(t.first_reply_at) - new Date(t.first_inbound_at)) / 60000)) : null;
+    const state = again
+      ? (t.last_direction === 'inbound' ? ['waiting for a reply', 'miss'] : ['replied', 'text'])
+      : (mins == null ? ['waiting for a reply', 'miss'] : [`replied in ${mins < 90 ? `${mins} min` : `${Math.round(mins / 60)} h`}${t.first_reply_by_name ? ` by ${firstName(t.first_reply_by_name)}` : ''}`, 'text']);
     rows.push({
-      id: `t${t.id}`, at: new Date(t.first_inbound_at), kind: 'text', tone: 'text', title: personLabel(t.customer_name, t.customer_phone_number),
-      parts: [`${sourceLabel(t.source)} text`, mins == null ? ['waiting for a reply', 'miss'] : [`replied in ${mins < 90 ? `${mins} min` : `${Math.round(mins / 60)} h`}${t.first_reply_by_name ? ` by ${firstName(t.first_reply_by_name)}` : ''}`, 'text']],
+      id: `t${t.id}:${again ? t.last_inbound_at : ''}`, at: new Date(again ? t.last_inbound_at : t.first_inbound_at), kind: 'text', tone: 'text', title: personLabel(t.customer_name, t.customer_phone_number),
+      parts: [`${sourceLabel(isLsa(t) ? 'Google Local Services Ads' : t.source)} text`, state],
     });
   });
   jobs.forEach((j) => rows.push({
@@ -212,23 +220,13 @@ function shapeLeadFeed({ calls = [], threads = [], jobs = [] }, tz, now, top = 8
   return finishFeed(rows, tz, now, top);
 }
 
-// The activity feed: calls and texts from people already known, payments, review gains and notes on jobs.
-function shapeActivityFeed({ calls = [], threads = [], payments = [], reviews = [], notes = [] }, jobName, tz, now, top = 8) {
+// The activity feed: what happened on the location's jobs in DryOps and JobNimbus. Stage changes, payments,
+// invoices and estimates created, and notes. No calls or texts: those are the lead feed's.
+function shapeActivityFeed({ moves = [], payments = [], docs = [], notes = [] }, jobName, tz, now, top = 8) {
   const rows = [];
-  calls.forEach((c) => rows.push({
-    id: `c${c.id}`, at: new Date(c.start_time), kind: 'call', tone: c.answered ? 'call' : 'miss',
-    title: c.answered ? `Call answered${num(c.duration) >= 60 ? ` · ${Math.round(num(c.duration) / 60)} min` : ''}` : (c.voicemail ? 'Missed call, voicemail' : 'Missed call'),
-    parts: [personLabel(c.customer_name, c.customer_phone_number), sourceLabel(c.source)],
-  }));
-  threads.forEach((t) => rows.push({
-    id: `t${t.id}:${t.last_inbound_at}`, at: new Date(t.last_inbound_at), kind: 'text', tone: 'text', title: `Text from ${personLabel(t.customer_name, t.customer_phone_number)}`,
-    parts: [t.last_direction === 'inbound' && t.last_preview ? `“${clip(t.last_preview, 70)}”` : 'Replied'],
-  }));
+  moves.forEach((m) => rows.push({ id: `s${m.id}`, at: new Date(m.changed_at), kind: 'move', tone: 'move', title: `${m.job} → ${m.new_status}`, parts: [`was ${m.old_status}`] }));
   payments.forEach((p) => rows.push({ id: `p${p.id}`, at: new Date(p.jn_created), kind: 'pay', tone: 'pay', title: `${money(p.amount)} received`, parts: [jobName(p.job_id) || 'Payment'] }));
-  reviews.forEach((r) => rows.push({
-    id: `r${r.account_id}:${r.day}`, at: new Date(`${r.day}T12:00:00Z`), dayOnly: true, kind: 'star', tone: 'star',
-    title: r.gain === 1 ? 'New Google review' : `${r.gain} new Google reviews`, parts: [`${r.total} reviews`, `${Number(r.rating).toFixed(1)} stars`, r.name].filter(Boolean),
-  }));
+  docs.forEach((d) => rows.push({ id: `d${d.id}`, at: new Date(d.at), kind: 'doc', tone: 'lead', title: `${d.what} on ${d.job}`, parts: [d.by ? `by ${firstName(d.by)}` : 'JobNimbus'] }));
   const others = rows.length, room = Math.max(Math.ceil(top / 2), top - others);
   notes.slice().sort((a, b) => new Date(b.at) - new Date(a.at)).slice(0, room)
     .forEach((n) => rows.push({ id: `n${n.id}`, at: new Date(n.at), kind: 'note', tone: 'note', title: `Note on ${n.job}`, parts: [`${n.by ? `${firstName(n.by)}: ` : ''}${clip(n.text, 90)}`] }));
@@ -258,6 +256,23 @@ function shapeGoogle(readings) {
   if (!profiles.length) return null;
   const top = profiles[0];
   return { name: top.name, reviews: top.reviews, rating: top.rating, answered: top.answered, gain: profiles.reduce((t, p) => t + p.gain, 0), since: top.since, profiles: profiles.length, rises: profiles.flatMap((p) => p.rises) };
+}
+
+// Does a JobNimbus webhook record change what a board shows? An activity: a note, or an invoice or estimate being
+// created. An attachment: a photo. A record whose kind cannot be read counts, so an unknown payload shape never hides news.
+function boardCares(kind, rec) {
+  const r = rec || {}, type = String(r.record_type_name || '');
+  if (kind === 'activity') return !type || /^(Note|Invoice Created|Estimate Created)$/.test(type);
+  if (kind === 'attachment') { const t = `${type} ${r.content_type || ''} ${r.filename || ''}`; return !t.trim() || /photo|image|\.(jpe?g|png|heic|webp)\b/i.test(t); }
+  return false;
+}
+
+// The best profile's share of impressions in the very first ad spot, as a whole percent (null with no impressions).
+function topShare(rows) {
+  const by = new Map();
+  (rows || []).forEach((r) => { if (r.abs_top_impression_pct == null || !num(r.impressions)) return; const a = by.get(r.account_id) || by.set(r.account_id, [0, 0]).get(r.account_id); a[0] += num(r.impressions) * num(r.abs_top_impression_pct); a[1] += num(r.impressions); });
+  const shares = [...by.values()].map(([w, n]) => Math.round(100 * w / n));
+  return shares.length ? Math.max(...shares) : null;
 }
 
 const KNOWN_TYPES = ['inspection', 'monitor', 'demo', 'closeout'];
@@ -308,6 +323,15 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
     );
     cache.set(key, { ...(hit || { t: 0 }), p });
     return p;
+  }
+
+  // A JobNimbus webhook says something new exists: the matching sections reload on the next read instead of
+  // waiting out their timer. The old value is kept, so a failed reload still shows what was there.
+  const NUDGE = { activity: ['notes:', 'feeds:'], attachment: ['photos:'] };
+  function nudge(kind) {
+    let n = 0;
+    cache.forEach((hit, key) => { if ((NUDGE[kind] || []).some((p) => key.startsWith(p)) && !hit.p && hit.t) { cache.set(key, { ...hit, t: 0 }); n += 1; } });
+    return n;
   }
 
   async function loadLink(token) {
@@ -451,7 +475,7 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
     return cached(`feeds:${link.id}`, 45e3, async () => {
       const now = clock(), since = new Date(now - 7 * DAY).toISOString(), recent = new Date(now - 3 * DAY).toISOString();
       const soft = (p) => p.catch((err) => { log('[board] feed part failed', err.message); return []; });
-      const [calls, threads, jobs, payments] = await Promise.all([
+      const [calls, threads, jobs, payments, history] = await Promise.all([
         soft(sbGet(`calls?${loc(link)}&direction=eq.inbound&start_time=gte.${enc(since)}&order=start_time.desc&limit=600`
           + '&select=id,location_id,start_time,answered,voicemail,first_call,source,customer_name,customer_phone_number,duration')),
         soft(sbGet(`sms_conversations?${loc(link)}&last_inbound_at=gte.${enc(since)}&order=last_inbound_at.desc&limit=300`
@@ -459,26 +483,32 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
         soft(sbGet(`jobs?${loc(link)}&jn_created=gte.${enc(since)}&callrail_call_id=is.null&or=(is_active.is.null,is_active.eq.true)&order=jn_created.desc&limit=300`
           + '&select=id,location_id,client_name,name,jn_created,lead_type,jn_source_name')),
         soft(sbGet(`payments?${loc(link)}&jn_created=gte.${enc(recent)}&method_id=not.eq.-1&amount=gt.0&order=jn_created.desc&limit=300&select=id,location_id,job_id,amount,jn_created`)),
+        soft(sbGet(`job_status_history?changed_at=gte.${enc(recent)}&old_status=not.is.null&jobs.${loc(link)}&order=changed_at.desc&limit=400`
+          + '&select=id,old_status,new_status,changed_at,jobs!inner(location_id,client_name,name)')),
       ]);
+      const moves = history.filter((h) => h.jobs && h.new_status && h.old_status !== h.new_status)
+        .map((h) => ({ id: h.id, location_id: h.jobs.location_id, changed_at: h.changed_at, old_status: h.old_status, new_status: h.new_status, job: cleanName(h.jobs.client_name, h.jobs.name) }));
       const jobIds = [...new Set(payments.map((p) => p.job_id).filter(Boolean))];
       const named = jobIds.length ? await soft(sbGet(`jobs?id=in.(${jobIds.slice(0, 200).map(enc).join(',')})&select=id,client_name,name`)) : [];
       const names = new Map(named.map((j) => [j.id, cleanName(j.client_name, j.name)]));
-      return { calls, threads, jobs, payments, recent, jobName: (id) => names.get(id) || '' };
+      return { calls, threads, jobs, payments, moves, recent, jobName: (id) => names.get(id) || '' };
     });
   }
 
   // Notes written on the locations' jobs in JobNimbus over the last three days (JobNimbus files a note under its own location id).
+  const JN_ACTIVITY = { Note: 'note', 'Invoice Created': 'Invoice created', 'Estimate Created': 'Estimate created' };
   function notes(link, b) {
     return cached(`notes:${link.id}`, 90e3, async () => {
       const byJn = new Map(b.locations.filter((l) => l.jn_location_id != null).map((l) => [String(l.jn_location_id), l.id]));
       if (!byJn.size) return [];
       const since = Math.floor((clock().getTime() - 3 * DAY) / 1000);
-      const filter = { must: [{ range: { date_created: { gte: since } } }, { term: { record_type_name: 'Note' } }, { terms: { 'location.id': [...byJn.keys()].map(Number) } }] };
+      const filter = { must: [{ range: { date_created: { gte: since } } }, { terms: { record_type_name: Object.keys(JN_ACTIVITY) } }, { terms: { 'location.id': [...byJn.keys()].map(Number) } }] };
       const j = await jnFetch(`activities?size=400&sort_field=date_created&sort_direction=desc&filter=${enc(JSON.stringify(filter))}`);
       return ((j && (j.activity || j.activities || j.results)) || []).map((a) => {
         const lid = byJn.get(String(a.location && a.location.id)), text = String(a.note || '').replace(/@\S+/g, ' ').replace(/\s+/g, ' ').trim();
-        if (!lid || a.record_type_name !== 'Note' || !text || !a.primary || a.primary.type !== 'job') return null;
-        return { id: a.jnid, location_id: lid, at: new Date(a.date_created * 1000).toISOString(), job: cleanName(a.primary.name, a.primary.name), by: String(a.created_by_name || '').replace(/\s*\(.*?\)\s*/g, ' ').trim(), text };
+        const what = JN_ACTIVITY[a.record_type_name], job = a.primary && a.primary.type === 'job' ? a.primary : (a.related || []).find((r) => r.type === 'job');
+        if (!lid || !what || !job || !job.name || (what === 'note' && !text)) return null;
+        return { id: a.jnid, location_id: lid, what, at: new Date(a.date_created * 1000).toISOString(), job: cleanName(job.name, job.name), by: String(a.created_by_name || '').replace(/\s*\(.*?\)\s*/g, ' ').trim(), text };
       }).filter(Boolean);
     });
   }
@@ -493,9 +523,17 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
       const from = new Date(clock().getTime() - 30 * DAY).toISOString().slice(0, 10);
       const rows = (await sbGet(`lsa_account_reports?account_id=in.(${accounts.map((a) => enc(a.account_id)).join(',')})&day=gte.${from}&order=day.asc&limit=5000`
         + '&select=account_id,day,business_name,total_reviews,avg_rating,phone_responsiveness')) || [];
+      // Top %: how often the profile's ad was the very first one shown, over the last 7 days (weighted by impressions).
+      const week = new Date(clock().getTime() - 7 * DAY).toISOString().slice(0, 10);
+      const ads = (await sbGet(`lsa_campaign_daily?account_id=in.(${accounts.map((a) => enc(a.account_id)).join(',')})&day=gte.${week}&channel_type=eq.LOCAL_SERVICES&limit=5000`
+        + '&select=account_id,impressions,abs_top_impression_pct').catch(() => [])) || [];
       const locOf = new Map(numbers.map((n) => [n.phone_norm, n.location_id])), accLoc = new Map(accounts.map((a) => [String(a.account_id), locOf.get(a.phone_norm)]));
       const out = new Map();
-      link.location_ids.forEach((id) => out.set(id, shapeGoogle(rows.filter((r) => accLoc.get(String(r.account_id)) === id))));
+      link.location_ids.forEach((id) => {
+        const g = shapeGoogle(rows.filter((r) => accLoc.get(String(r.account_id)) === id));
+        if (g) g.top = topShare(ads.filter((r) => accLoc.get(String(r.account_id)) === id));
+        out.set(id, g);
+      });
       return out;
     });
   }
@@ -513,11 +551,11 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
       const known = (t) => t.first_inbound_at !== t.last_inbound_at;
       return {
         id: l.id, tab: tabLabel(l.name), brand: String(l.name || '').replace(/ of .+$/i, ''), city: s.city, logo: s.logo, today: s.today, month: s.month,
-        google: g && { name: g.name, reviews: g.reviews, rating: g.rating, answered: g.answered, gain: g.gain, since: g.since, profiles: g.profiles },
-        leads: shapeLeadFeed({ calls: calls.filter((x) => x.first_call), threads: threads.filter((t) => t.first_inbound_at && !known(t)), jobs: fd ? mine(fd.jobs) : [] }, tz, now),
+        google: g && { name: g.name, reviews: g.reviews, rating: g.rating, answered: g.answered, top: g.top, gain: g.gain, since: g.since, profiles: g.profiles },
+        leads: shapeLeadFeed({ calls: calls.filter((x) => x.first_call || isLsa(x)), threads: threads.filter((t) => t.first_inbound_at && (!known(t) || isLsa(t))), jobs: fd ? mine(fd.jobs) : [] }, tz, now),
         activity: shapeActivityFeed({
-          calls: calls.filter((x) => !x.first_call && x.start_time >= fd.recent), threads: threads.filter((t) => known(t) && t.last_inbound_at >= fd.recent),
-          payments: fd ? mine(fd.payments) : [], reviews: g ? g.rises.filter((r) => r.day >= (fd ? fd.recent.slice(0, 10) : '')) : [], notes: mine(nt),
+          moves: fd ? mine(fd.moves) : [], payments: fd ? mine(fd.payments) : [],
+          docs: mine(nt).filter((n) => n.what !== 'note'), notes: mine(nt).filter((n) => n.what === 'note'),
         }, fd ? fd.jobName : () => '', tz, now),
         photos: p ? { total: p.total, people: p.people.size, list: p.list } : { total: 0, people: 0, list: [] },
       };
@@ -595,7 +633,7 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
     app.get('/board/:token/logo/:id', image(logo));
   }
 
-  return { mount, loadLink, data, expansionData };
+  return { mount, loadLink, data, expansionData, nudge };
 }
 
-module.exports = { createBoard, shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule, BOARD_COLUMNS, hiddenScreens, mapStages, shapeLeadFeed, shapeActivityFeed, shapeGoogle, sourceLabel, tabLabel };
+module.exports = { createBoard, shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule, BOARD_COLUMNS, hiddenScreens, mapStages, shapeLeadFeed, shapeActivityFeed, shapeGoogle, topShare, sourceLabel, tabLabel, boardCares };

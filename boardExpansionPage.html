@@ -23,11 +23,45 @@
   #fit { position: relative; width: 100%; height: 100%; overflow: hidden; }
   #stage { position: absolute; left: 50%; top: 50%; width: 1920px; height: 1080px; margin: -540px 0 0 -960px; background: var(--ground); transform-origin: center center; padding: 22px 30px; display: flex; flex-direction: column; gap: 14px; font-variant-numeric: tabular-nums; overflow: hidden; }
 
-  #splash { position: fixed; inset: 0; z-index: 100; background: #0d1b4b; display: flex; flex-direction: column; align-items: center; justify-content: center; transition: opacity 450ms ease; }
-  #splash.lift { opacity: 0; pointer-events: none; }
-  #splash .mark { font-size: 22vh; font-weight: 800; letter-spacing: -0.04em; line-height: 1; color: #fff; }
-  #splash .mark span { color: #60A5FA; }
-  #splash p { position: absolute; bottom: 9vh; margin: 0; font-size: 2.4vh; font-weight: 600; color: rgba(255,255,255,0.6); min-height: 1em; }
+  /* The web app's loading screen (components/SplashLoading.web.tsx in the app repo), unchanged but for its size:
+     a drop lands, its ripple settles into the O of "DO", the D comes out, the water drains and refills,
+     and the navy opens like an iris from the O once the board has its data. */
+  @property --splash-r { syntax: '<length>'; inherits: false; initial-value: 0px; }
+  .splash { position: fixed; inset: 0; z-index: 100; background: #1C2333; display: flex; align-items: center; justify-content: center; overflow: hidden;
+    --splash-w: 26vmin; --splash-ox: calc(var(--splash-w) * 0.184); }
+  .splash svg { width: var(--splash-w); height: auto; overflow: visible; display: block; }
+  .splash .d { animation: splash-d 520ms cubic-bezier(.16,1,.3,1) 520ms both; }
+  .splash .drop { transform-box: fill-box; transform-origin: center; animation: splash-drop 420ms cubic-bezier(.55,0,1,.45) both; }
+  .splash .ring { transform-box: fill-box; transform-origin: center; animation: splash-ring 600ms cubic-bezier(.16,1,.3,1) 400ms both; }
+  .splash .ripple { transform-box: fill-box; transform-origin: center; animation: splash-ripple 1000ms cubic-bezier(.16,1,.3,1) 420ms both; }
+  .splash .ripple.b { animation-delay: 560ms; animation-duration: 1200ms; --splash-to: 2.9; }
+  .splash .water { animation: splash-in 300ms linear 760ms both; }
+  .splash .level { animation: splash-level 2200ms cubic-bezier(.45,0,.55,1) 900ms infinite alternate both; }
+  .splash .wave { animation: splash-wave 1500ms linear infinite; }
+  @keyframes splash-drop { 0% { transform: translateY(-300px) scaleY(1.5); opacity: 1 } 92% { transform: translateY(0) scaleY(1.25); opacity: 1 } 100% { transform: translateY(0) scale(1.6, .7); opacity: 0 } }
+  @keyframes splash-ring { 0% { transform: scale(.1); opacity: 0 } 18% { opacity: 1 } 100% { transform: scale(1); opacity: 1 } }
+  @keyframes splash-ripple { 0% { transform: scale(.9); opacity: 0 } 6% { opacity: .55 } 100% { transform: scale(var(--splash-to, 2.1)); opacity: 0 } }
+  @keyframes splash-d { 0% { clip-path: inset(0 0 0 100%); transform: translateX(36px) } 100% { clip-path: inset(0 0 0 0); transform: translateX(0) } }
+  @keyframes splash-in { from { opacity: 0 } to { opacity: 1 } }
+  @keyframes splash-level { from { transform: translateY(0) } to { transform: translateY(80px) } }
+  @keyframes splash-wave { from { transform: translateX(0) } to { transform: translateX(-72px) } }
+  .splash.leave { pointer-events: none; }
+  .splash.leave.iris {
+    -webkit-mask-image: radial-gradient(circle at calc(50% + var(--splash-ox)) 50%, transparent var(--splash-r), #000 calc(var(--splash-r) + 1.5px));
+    mask-image: radial-gradient(circle at calc(50% + var(--splash-ox)) 50%, transparent var(--splash-r), #000 calc(var(--splash-r) + 1.5px));
+    animation: splash-iris 640ms cubic-bezier(.65,0,.35,1) forwards; }
+  .splash.leave.fade { animation: splash-out 240ms ease-out forwards; }
+  .splash.leave svg { animation: splash-mark-out 360ms cubic-bezier(.7,0,.84,0) forwards; transform-origin: calc(50% + var(--splash-ox)) 50%; }
+  @keyframes splash-iris { from { --splash-r: 0px } to { --splash-r: 82vmax } }
+  @keyframes splash-out { to { opacity: 0 } }
+  @keyframes splash-mark-out { to { transform: scale(1.18); opacity: 0 } }
+  @media (prefers-reduced-motion: reduce) {
+    .splash .d, .splash .ring, .splash .water, .splash .level, .splash .wave { animation: none; }
+    .splash .drop, .splash .ripple { display: none; }
+    .splash.leave.iris, .splash.leave.fade { -webkit-mask-image: none; mask-image: none; animation: splash-out 200ms linear forwards; }
+    .splash.leave svg { animation: none; }
+  }
+  .splash p { position: absolute; bottom: 9vh; margin: 0; font-size: 2.4vh; font-weight: 600; color: rgba(255,255,255,0.6); min-height: 1em; }
 
   .head { height: 72px; flex: none; display: flex; align-items: center; gap: 22px; }
   .tabs { display: flex; gap: 2px; margin-left: -12px; margin-right: auto; min-width: 0; }
@@ -54,14 +88,14 @@
 
   /* Location tab */
   .wallv { display: grid; grid-template-columns: 1fr 1fr 1.08fr; grid-template-rows: 168px minmax(0, 1fr); gap: 20px 34px; }
-  .band { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 44px; align-items: center; background: var(--raised); border-radius: 14px; padding: 0 30px; }
+  .band { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 36px; align-items: center; background: var(--raised); border-radius: 14px; padding: 0 30px; }
   .who { display: flex; align-items: center; gap: 20px; min-width: 0; }
   .who .logo { background: #fff; border-radius: 10px; padding: 8px 12px; display: flex; flex: none; }
-  .who .logo img { height: 60px; width: auto; max-width: 210px; object-fit: contain; display: block; }
-  .who h1 { margin: 0; font-size: 34px; font-weight: 800; letter-spacing: -0.6px; white-space: nowrap; }
+  .who .logo img { height: 54px; width: auto; max-width: 180px; object-fit: contain; display: block; }
+  .who h1 { margin: 0; font-size: 30px; font-weight: 800; letter-spacing: -0.6px; white-space: nowrap; }
   .who p { margin: 2px 0 0; font-size: 23px; font-weight: 700; color: var(--ink-3); white-space: nowrap; }
   .figs { display: flex; justify-content: space-between; align-items: center; gap: 18px; }
-  .figs .num { font-size: 56px; font-weight: 800; letter-spacing: -0.03em; line-height: 0.98; white-space: nowrap; }
+  .figs .num { font-size: 52px; font-weight: 800; letter-spacing: -0.03em; line-height: 0.98; white-space: nowrap; }
   .figs .lbl { font-size: 20px; font-weight: 700; color: var(--ink-3); margin-top: 6px; white-space: nowrap; }
   .figs .lbl b { color: var(--ink-2); font-weight: 800; }
   .figs .sep { width: 1px; height: 92px; background: var(--hairline); flex: none; }
@@ -95,11 +129,9 @@
 
   /* All locations: one line per location, the same figures side by side */
   .allv { display: flex; flex-direction: column; }
-  .lrow { display: grid; grid-template-columns: 330px 110px repeat(3, 1fr) repeat(3, 1.35fr) 1.7fr; align-items: center; flex: 1 1 0; min-height: 0; border-top: 1px solid var(--rule); padding: 0 6px; cursor: pointer; }
+  .lrow { display: grid; grid-template-columns: 260px 110px repeat(3, 1fr) repeat(3, 1.35fr) 1.7fr; align-items: center; flex: 1 1 0; min-height: 0; border-top: 1px solid var(--rule); padding: 0 6px; cursor: pointer; }
   .lrow > div { text-align: right; font-size: 34px; font-weight: 800; letter-spacing: -0.4px; white-space: nowrap; }
-  .lrow > div:first-child { text-align: left; display: flex; align-items: center; gap: 16px; font-size: 27px; letter-spacing: -0.3px; }
-  .lrow .logo { background: #fff; border-radius: 8px; padding: 5px 8px; display: flex; flex: none; width: 124px; height: 46px; align-items: center; justify-content: center; }
-  .lrow .logo img { max-height: 36px; max-width: 108px; width: auto; height: auto; display: block; }
+  .lrow > div:first-child { text-align: left; display: flex; align-items: center; gap: 16px; font-size: 30px; letter-spacing: -0.3px; }
   .lrow.heads { flex: none; height: 50px; border-top: 0; cursor: default; }
   .lrow.heads > div { font-size: 20px; font-weight: 700; color: var(--ink-3); letter-spacing: 0; }
   .lrow.total { background: var(--raised); border-radius: 12px; border-top: 0; cursor: default; }
@@ -113,7 +145,18 @@
 </style>
 </head>
 <body>
-<div id="splash" aria-hidden="true"><div class="mark">D<span>O</span></div><p id="splash-note"></p></div>
+<div id="splash" class="splash" role="progressbar" aria-label="Loading DryOps">
+  <svg viewBox="0 0 348 200" aria-hidden="true">
+    <defs><clipPath id="splash-counter"><circle cx="238" cy="100" r="37"/></clipPath></defs>
+    <path class="d" fill="#fff" fill-rule="evenodd" d="M40 30H110A70 70 0 0 1 110 170H40ZM75 62V138H108A38 38 0 0 0 108 62Z"/>
+    <g clip-path="url(#splash-counter)" class="water"><g class="level"><path class="wave" fill="#60A5FA" fill-opacity="0.5" d="M130 66q18-9 36 0t36 0 36 0 36 0 36 0 36 0 36 0V260H130Z"/></g></g>
+    <circle class="ripple" cx="238" cy="100" r="70" fill="none" stroke="#60A5FA" stroke-width="2"/>
+    <circle class="ripple b" cx="238" cy="100" r="70" fill="none" stroke="#60A5FA" stroke-width="2"/>
+    <circle class="ring" cx="238" cy="100" r="53" fill="none" stroke="#60A5FA" stroke-width="34"/>
+    <circle class="drop" cx="238" cy="100" r="13" fill="#60A5FA"/>
+  </svg>
+  <p id="splash-note"></p>
+</div>
 <div id="fit"><div id="stage">
   <header class="head">
     <nav class="tabs" id="tabs" role="tablist" aria-label="Locations"></nav>
@@ -137,10 +180,12 @@
     job: '<svg viewBox="0 0 24 24"><path d="M4 8h16v11H4zM9 8V5h6v3"/></svg>',
     pay: '<svg viewBox="0 0 24 24"><path d="M12 3v18M16.500 7.500c-.8-1.200-2.400-2-4.500-2-2.500 0-4 1.300-4 3s1.500 2.600 4 3.200 4.500 1.300 4.500 3.300-1.800 3-4.500 3c-2.300 0-4-.9-4.800-2.300"/></svg>',
     star: '<svg viewBox="0 0 24 24"><path d="m12 3 2.700 5.700 6.300.8-4.600 4.300 1.200 6.200L12 17l-5.600 3 1.200-6.200L3 9.500l6.300-.8L12 3Z"/></svg>',
+    move: '<svg viewBox="0 0 24 24"><path d="M4 12h15M13 6l6 6-6 6"/></svg>',
+    doc: '<svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6zM14 3v5h5M9 13h6M9 17h4"/></svg>',
     note: '<svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6zM9 11h7M9 15h7M9 7h3"/></svg>'
   };
   // tone → [ink, the same colour at low strength behind the icon]
-  var TONE = { lead: ['#2A8FD3', '#0F2A3F'], call: ['#C7C7CC', '#2C2C2E'], miss: ['#FF453A', '#3D1412'], text: ['#2BB3A3', '#0D2F2B'], pay: ['#30D158', '#0E3519'], star: ['#FFB224', '#3A2A08'], note: ['#A08BE8', '#272042'] };
+  var TONE = { lead: ['#2A8FD3', '#0F2A3F'], call: ['#C7C7CC', '#2C2C2E'], miss: ['#FF453A', '#3D1412'], text: ['#2BB3A3', '#0D2F2B'], pay: ['#30D158', '#0E3519'], star: ['#FFB224', '#3A2A08'], move: ['#2BB3A3', '#0D2F2B'], note: ['#A08BE8', '#272042'] };
 
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   function money(v) { return '$' + Math.round(v || 0).toLocaleString('en-US'); }
@@ -174,11 +219,12 @@
     var figs = m ? fig(m.leads, 'leads', '') + fig(m.landed, 'landed', '') + fig(lr == null ? '–' : lr + '%', 'land rate', landClass(lr)) + '<div class="sep"></div>' +
       fig(short(m.invoiced), 'invoiced', '') + fig(short(m.collected), 'collected', '') + fig(short(m.ar), 'open AR', '') : '<div class="quiet">Figures are not available right now</div>';
     if (g) figs += '<div class="sep"></div>' + fig(g.rating.toFixed(1) + '<span class="star">★</span>', 'Google · <b>' + g.reviews.toLocaleString('en-US') + '</b> reviews' + (g.gain > 0 ? ' · <b class="good">+' + g.gain + '</b>' : ''), '');
+    if (g && g.top != null) figs += fig(g.top + '%', 'top % · 7 days', '');
     var missed = t.missed ? ' · <b class="bad">' + t.missed + ' missed</b>' : '';
     var ph = l.photos || { list: [], total: 0, people: 0 };
     return '<div class="band rise"><div class="who">' + logo(l) + '<div><h1>' + esc(l.brand) + '</h1><p>' + esc(l.city || l.tab) + ' · ' + esc(DATA.monthLabel) + '</p></div></div><div class="figs">' + figs + '</div></div>' +
       '<div class="feed rise" style="--i:1">' + feedHtml(l, 'leads', 'Leads', (t.leads || 0) + ' today' + (t.calls != null ? ' · ' + t.calls + ' calls' + missed : ''), 'No new leads in the last week') + '</div>' +
-      '<div class="feed rise" style="--i:2">' + feedHtml(l, 'activity', 'Activity', 'calls, texts, payments, reviews, notes', 'Nothing in the last three days') + '</div>' +
+      '<div class="feed rise" style="--i:2">' + feedHtml(l, 'activity', 'Activity', 'DryOps and JobNimbus', 'Nothing in the last three days') + '</div>' +
       '<div class="pwall rise" style="--i:3"><div class="colh">Photos<span>' + (ph.total ? ph.total + ' today · ' + ph.people + (ph.people === 1 ? ' person' : ' people') : 'today') + '</span></div>' +
       (ph.list.length ? ph.list.slice(0, 5).map(function (p) {
         return '<figure class="ph"><img src="' + BASE + '/photo/' + encodeURIComponent(p.id) + '" alt="" loading="eager"><span class="t">' + esc(when(p.at, p.t)) + '</span><figcaption>' + esc(p.who) + '<small>' + esc(p.by) + '</small></figcaption></figure>';
@@ -196,10 +242,10 @@
     var h = '<div class="lrow heads rise"><div>' + esc(DATA.monthLabel) + '</div><div>Today</div><div>Leads</div><div>Landed</div><div>Land rate</div><div>Invoiced</div><div>Collected</div><div>Open AR</div><div>Google</div></div>';
     LOCS.forEach(function (l, i) {
       var m = l.month, t = l.today || {}, g = l.google;
-      if (!m) { h += '<div class="lrow rise" data-go="' + (i + 1) + '" style="--i:' + (i + 1) + '"><div>' + logo(l) + esc(l.tab) + '</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div></div>'; return; }
+      if (!m) { h += '<div class="lrow rise" data-go="' + (i + 1) + '" style="--i:' + (i + 1) + '"><div>' + esc(l.tab) + '</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div><div class="zero">–</div></div>'; return; }
       var lr = pct(m.landed, m.leads);
       S.tl += t.leads || 0; S.leads += m.leads; S.landed += m.landed; S.invoiced += m.invoiced; S.collected += m.collected; S.ar += m.ar;
-      h += '<div class="lrow rise" data-go="' + (i + 1) + '" style="--i:' + (i + 1) + '"><div>' + logo(l) + esc(l.tab) + '</div><div>' + n(t.leads) + '</div><div>' + n(m.leads, m.leads === best.leads) + '</div><div>' + n(m.landed, m.landed === best.landed) + '</div>' +
+      h += '<div class="lrow rise" data-go="' + (i + 1) + '" style="--i:' + (i + 1) + '"><div>' + esc(l.tab) + '</div><div>' + n(t.leads) + '</div><div>' + n(m.leads, m.leads === best.leads) + '</div><div>' + n(m.landed, m.landed === best.landed) + '</div>' +
         '<div class="' + landClass(lr) + '">' + (lr == null ? '–' : lr + '%') + '</div><div>' + $(m.invoiced, m.invoiced === best.invoiced) + '</div><div>' + $(m.collected, m.collected === best.collected) + '</div><div>' + money(m.ar) + '</div>' +
         '<div>' + (g ? g.rating.toFixed(1) + '<span class="star" style="font-size:0.7em;vertical-align:0.1em;margin-left:5px">★</span><small>' + g.reviews.toLocaleString('en-US') + '</small>' + (g.gain > 0 ? '<small class="good">+' + g.gain + '</small>' : '') : '<span class="zero">–</span>') + '</div></div>';
     });
@@ -290,19 +336,22 @@
       .then(function (d) { apply(d); lastOk = Date.now(); failures = 0; })
       .then(liftSplash, function () { failures += 1; if (!lastOk) document.getElementById('splash-note').textContent = 'Can’t reach DryOps, retrying'; }).then(tick);
   }
-  var splashUp = true;
+  // The splash plays its entrance (about a second and a half) before it opens, so the mark is never cut off half-drawn.
+  var splashUp = true, SPLASH_MIN = STILL ? 0 : 1600;
   function liftSplash() {
     if (!splashUp || !lastOk) return;
     splashUp = false;
-    var gone = false;
-    var done = function () { if (gone) return; gone = true; var el = document.getElementById('splash'); el.className = 'lift'; setTimeout(function () { el.style.display = 'none'; }, 500); show(current, 1); };
-    requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(done, 250); }); });
-    setTimeout(done, 1200);                                  // a browser that is not painting yet still lifts it
+    setTimeout(function () {
+      var el = document.getElementById('splash'), iris = !reduce && window.CSS && 'registerProperty' in CSS;
+      el.className = 'splash leave ' + (iris ? 'iris' : 'fade');
+      setTimeout(function () { el.style.display = 'none'; }, 700);      // a timer, so a missed animation end cannot strand the cover
+      show(current, 1);
+    }, Math.max(0, SPLASH_MIN - (Date.now() - loadedAt)));
   }
   function fit() { var box = document.getElementById('fit'), k = Math.min(box.clientWidth / 1920, box.clientHeight / 1080); document.getElementById('stage').style.transform = 'scale(' + k + ')'; }
   window.addEventListener('resize', fit);
   fit(); tick(); refresh();
-  setInterval(refresh, 30000);
+  setInterval(refresh, 15000);
   setInterval(tick, 5000);
   // A fresh copy of the page once a day (4 AM local) picks up new releases without anyone touching the TV.
   setInterval(function () { var h = new Date().getHours(); if (h === 4 && Date.now() - loadedAt > 3600000 && !failures) location.reload(); }, 600000);
