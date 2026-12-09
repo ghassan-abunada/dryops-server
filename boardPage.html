@@ -106,6 +106,12 @@
   @keyframes sweep { 0% { opacity: 0.95; transform: scaleX(0); } 55% { opacity: 0.95; transform: scaleX(1); } 100% { opacity: 0; transform: scaleX(1); } }
   .tab { transition: color 300ms ease; }
   .tab[hidden] { display: none; }
+  /* The app's splash (the DO mark on navy) covers the board until its first screen is drawn. */
+  #splash { position: fixed; inset: 0; z-index: 100; background: #0d1b4b; display: flex; flex-direction: column; align-items: center; justify-content: center; transition: opacity 450ms ease; }
+  #splash.lift { opacity: 0; pointer-events: none; }
+  #splash .mark { font-size: 22vh; font-weight: 800; letter-spacing: -0.04em; line-height: 1; color: #fff; }
+  #splash .mark span { color: #60A5FA; }
+  #splash p { position: absolute; bottom: 9vh; margin: 0; font-size: 2.4vh; font-weight: 600; color: rgba(255,255,255,0.6); min-height: 1em; }
 
   /* Stats matrix */
   .matrix { display: flex; flex-direction: column; height: 100%; }
@@ -276,6 +282,7 @@
 </style>
 </head>
 <body>
+  <div id="splash" aria-hidden="true"><div class="mark">D<span>O</span></div><p id="splash-note"></p></div>
 
 <div id="fit">
   <div id="stage">
@@ -935,7 +942,17 @@
     return getJson(BASE + '/data').then(function (d) {
       applyData(d); lastOk = Date.now(); failures = 0; renderAll();
       if (d.map && !MAP) return getJson('/board/map-' + d.map + '.json').then(function (m) { MAP = m; renderMap(); }).catch(function () {});
-    }).catch(function () { failures += 1; }).then(tick);
+    }).then(liftSplash, function () { failures += 1; if (!lastOk) document.getElementById('splash-note').textContent = 'Can’t reach DryOps, retrying'; }).then(tick);
+  }
+
+  // The splash lifts once the first data is drawn (two frames later, so the screen under it has painted),
+  // and the rotation's clock starts from that moment.
+  var splashUp = true;
+  function liftSplash() {
+    if (!splashUp || !lastOk) return;
+    splashUp = false;
+    var done = function () { var el = document.getElementById('splash'); el.className = 'lift'; setTimeout(function () { el.style.display = 'none'; }, 500); restart(); };
+    requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(done, 250); }); });
   }
 
   fit();
