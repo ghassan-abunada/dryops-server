@@ -7707,6 +7707,24 @@ const board = require('./board').createBoard({
 });
 board.mount(app);
 
+// ── JobNimbus activity + attachment webhooks ──────────────────────────────────
+// POST /webhooks/jobnimbus/activities and /attachments (automations "When an Activity / Attachment is Created or
+// Modified", same secret gate as the jobs webhook). Nothing is stored: a note, an invoice or estimate being created,
+// or a photo tells the wall boards to reload that section now instead of on their timer. The first deliveries after
+// a boot log their field names, so the payload shape can be read from the logs.
+const jnNudgeSeen = { activity: 0, attachment: 0 };
+const jnNudge = (kind) => (req, res) => {
+  if (!webhookTokenOk(req)) return res.status(401).json({ error: 'unauthorized' });
+  const rec = unwrapRecord(req.body);
+  if (!rec || typeof rec !== 'object') return res.status(200).json({ ok: true, skipped: 'empty body' });
+  if (jnNudgeSeen[kind] < 5) { jnNudgeSeen[kind] += 1; console.log(`[jn-webhook:${kind}] shape`, rec.record_type_name || rec.type || '', 'keys=', Object.keys(rec).slice(0, 50).join(',')); }
+  const { boardCares } = require('./board');
+  const cares = boardCares(kind, rec);
+  return res.status(200).json({ ok: true, refreshed: cares ? board.nudge(kind) : 0 });
+};
+app.post('/webhooks/jobnimbus/activities', jnNudge('activity'));
+app.post('/webhooks/jobnimbus/attachments', jnNudge('attachment'));
+
 // Dory, the in-app assistant (dory/index.js): answers as the asker through
 // typed, permission-gated tools; history, rules and usage live in Postgres so
 // the model (DORY_MODEL_FAST / DORY_MODEL_STRONG = provider:model) is swappable.

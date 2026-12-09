@@ -130,3 +130,66 @@ test('map stages: a link picks which stages get a pin and each pin carries its s
   assert.deepEqual(mapJobs.map((j) => [j[0], j[5]]).sort(), [['In storage', 1], ['PO in progress', 0]]);
   assert.deepEqual(mapStages(null), []);
 });
+
+// ── Expansion board ──
+const { shapeLeadFeed, shapeActivityFeed, shapeGoogle, topShare, sourceLabel, tabLabel } = require('../board');
+
+test('expansion: tab labels and source names', () => {
+  assert.deepEqual(['24 Hour Flood Pros of Austin', 'Arkansas Water and Fire', 'A1 Restoration of Tulsa'].map(tabLabel), ['Austin', 'Arkansas', 'Tulsa']);
+  assert.equal(sourceLabel('Google Local Services Ads'), 'Google LSA');
+  assert.equal(sourceLabel('24hourfloodpros.com'), 'Website');
+  assert.equal(sourceLabel(null), 'Direct');
+  assert.equal(cleanName('Cate Powell(RAL)', ''), 'Cate Powell');
+});
+
+test('expansion: lead feed is newest first and says what became of each lead', () => {
+  const now = new Date('2026-12-09T20:00:00Z');
+  const rows = shapeLeadFeed({
+    calls: [{ id: 1, start_time: '2026-12-09T15:00:00Z', answered: false, voicemail: true, source: 'Google Local Services Ads', customer_name: 'WIRELESS CALLER', customer_phone_number: '+15125550147' }],
+    threads: [{ id: 2, first_inbound_at: '2026-12-09T18:00:00Z', first_reply_at: '2026-12-09T18:04:00Z', first_reply_by_name: 'Ali Khan', source: 'Google Local Services Ads', customer_name: 'Dana W' }],
+    jobs: [{ id: 3, jn_created: '2026-12-09T16:00:00Z', client_name: 'Okafor (ATX - MIT)', lead_type: 'Plumber', jn_source_name: 'Reliant' }],
+  }, 'America/Chicago', now);
+  assert.deepEqual(rows.map((r) => r.kind), ['text', 'job', 'call']);
+  const back = shapeLeadFeed({ threads: [{ id: 9, first_inbound_at: '2026-12-08T18:00:00Z', last_inbound_at: '2026-12-09T19:00:00Z', last_direction: 'inbound', customer_name: 'Google Local Services', customer_phone_number: '+19195550100' }] }, 'America/Chicago', now);
+  assert.deepEqual([back[0].title, back[0].parts], ['(919) 555-0100', ['Google LSA text', ['waiting for a reply', 'miss']]]);
+  assert.deepEqual(rows[0].parts, ['Google LSA text', ['replied in 4 min by Ali', 'text']]);
+  assert.equal(rows[1].title, 'Okafor');
+  assert.equal(rows[2].title, '(512) 555-0147');
+  assert.deepEqual(rows[2].parts[1], ['missed, left a voicemail', 'miss']);
+});
+
+test('expansion: notes take at most half the activity feed while other things happened', () => {
+  const now = new Date('2026-12-09T20:00:00Z');
+  const notes = Array.from({ length: 12 }, (_, i) => ({ id: i, at: new Date(now - i * 60000).toISOString(), job: 'Job', by: 'Tina Ray', text: 'x' }));
+  const payments = Array.from({ length: 6 }, (_, i) => ({ id: i, jn_created: new Date(now - 3600e3 - i * 60000).toISOString(), amount: 4280, job_id: 'j' }));
+  const mixed = shapeActivityFeed({ notes, payments }, () => 'Bennett', 'America/Chicago', now);
+  const moved = shapeActivityFeed({ moves: [{ id: 1, changed_at: now.toISOString(), old_status: 'Lead', new_status: 'In Progress', job: 'Okafor' }], docs: [{ id: 'x', at: now.toISOString(), what: 'Invoice created', job: 'Okafor', by: 'Tina Ray' }] }, () => '', 'America/Chicago', now);
+  assert.deepEqual(moved.map((r) => [r.title, r.parts[0]]).sort(), [['Invoice created on Okafor', 'by Tina'], ['Okafor → In Progress', 'was Lead']]);
+  assert.equal(mixed.filter((r) => r.kind === 'note').length, 4);
+  assert.equal(mixed.find((r) => r.kind === 'pay').title, '$4,280 received');
+  assert.equal(shapeActivityFeed({ notes }, () => '', 'America/Chicago', now).length, 8);
+});
+
+test('expansion: Google standing leads with the profile that has the most reviews', () => {
+  const g = shapeGoogle([
+    { account_id: 'a', day: '2026-12-01', total_reviews: 700, avg_rating: 5, phone_responsiveness: 0.9, business_name: 'Big' },
+    { account_id: 'b', day: '2026-12-01', total_reviews: 100, avg_rating: 4.8, phone_responsiveness: 0.7, business_name: 'Small' },
+    { account_id: 'a', day: '2026-12-09', total_reviews: 706, avg_rating: 5, phone_responsiveness: 0.88, business_name: 'Big' },
+  ]);
+  assert.equal(g.name, 'Big'); assert.equal(g.reviews, 706); assert.equal(g.gain, 6); assert.equal(g.answered, 88); assert.equal(g.profiles, 2);
+  assert.equal(g.rises.length, 1);
+  assert.equal(shapeGoogle([]), null);
+  assert.equal(topShare([{ account_id: 'a', impressions: 100, abs_top_impression_pct: 0.5 }, { account_id: 'a', impressions: 300, abs_top_impression_pct: 0.7 }, { account_id: 'b', impressions: 10, abs_top_impression_pct: 0.2 }]), 65);
+  assert.equal(topShare([{ account_id: 'a', impressions: 0, abs_top_impression_pct: 1 }]), null);
+});
+
+test('webhooks: only news a board shows makes it reload', () => {
+  const { boardCares } = require('../board');
+  assert.equal(boardCares('activity', { record_type_name: 'Note' }), true);
+  assert.equal(boardCares('activity', { record_type_name: 'Invoice Created' }), true);
+  assert.equal(boardCares('activity', { record_type_name: 'Task Modified' }), false);
+  assert.equal(boardCares('activity', {}), true);
+  assert.equal(boardCares('attachment', { record_type_name: 'Photo' }), true);
+  assert.equal(boardCares('attachment', { content_type: 'application/pdf', filename: 'estimate.pdf' }), false);
+  assert.equal(boardCares('attachment', { filename: 'IMG_2041.JPG' }), true);
+});
