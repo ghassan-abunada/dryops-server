@@ -47,7 +47,7 @@ function shortLocation(fullName) {
 // "Mohamed Sayed (TXWF - DAL - MIT)" → "Mohamed Sayed"
 function cleanName(clientName, jobName) {
   const raw = String(clientName || '').trim() || String(jobName || '').split(' (')[0];
-  return raw.split(' (')[0].replace(/\s+/g, ' ').replace(/\d+$/, '').trim() || 'Job';
+  return raw.split(/\s*\(/)[0].replace(/\s+/g, ' ').replace(/\d+$/, '').trim() || 'Job';
 }
 
 // Schedule order: technicians, then project managers, then owners.
@@ -170,6 +170,96 @@ function shapeJobs(jobs, tagOf, now, top = 8, stages = []) {
   return { board, mapJobs };
 }
 
+// ── Expansion board (config.kind = 'expansion'): one tab per location ──────────
+
+const phoneLabel = (n) => { const d = String(n || '').replace(/\D/g, '').slice(-10); return d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : 'Unknown caller'; };
+const personLabel = (name, phone) => { const n = String(name || '').trim(); return n && !/^(unknown|wireless caller|anonymous|unavailable|no id|google local services|toll free)/i.test(n) && !/^[\d\s()+-]+$/.test(n) ? n.replace(/\s*,\s*/g, ', ').replace(/\b([A-Z])([A-Z]+)\b/g, (m, a, b) => a + b.toLowerCase()) : phoneLabel(phone); };
+const firstName = (n) => String(n || '').trim().split(/\s+/)[0] || '';
+const clip = (t, n) => { const x = String(t || '').replace(/\s+/g, ' ').trim(); return x.length > n ? `${x.slice(0, n - 1).trimEnd()}…` : x; };
+const money = (v) => `$${Math.round(num(v)).toLocaleString('en-US')}`;
+// CallRail's source names → what a manager calls them.
+function sourceLabel(source) {
+  const s = String(source || '');
+  if (/local services/i.test(s)) return 'Google LSA';
+  if (/google ads/i.test(s)) return 'Google Ads';
+  if (/google my business/i.test(s)) return 'Google profile';
+  if (/google/i.test(s)) return 'Google';
+  if (/umbrella|kall8/i.test(s)) return 'Brand line';
+  if (/\.com$|website/i.test(s)) return 'Website';
+  if (!s || /unknown|direct/i.test(s)) return 'Direct';
+  return s.replace(/ organic$/i, '');
+}
+const tabLabel = (name) => { const s = shortLocation(name); return s.city || String(name || '').replace(/\s+(Water and Fire|Restoration|Packout).*$/i, '').trim() || s.name; };
+
+// The lead feed: first-time callers, new text threads and jobs created with no call behind them. Newest first.
+function shapeLeadFeed({ calls = [], threads = [], jobs = [] }, tz, now, top = 8) {
+  const rows = [];
+  calls.forEach((c) => rows.push({
+    id: `c${c.id}`, at: new Date(c.start_time), kind: 'call', tone: c.answered ? 'lead' : 'miss', title: personLabel(c.customer_name, c.customer_phone_number),
+    parts: [sourceLabel(c.source), c.answered ? ['answered', 'lead'] : [c.voicemail ? 'missed, left a voicemail' : 'missed', 'miss']],
+  }));
+  threads.forEach((t) => {
+    const mins = t.first_reply_at ? Math.max(1, Math.round((new Date(t.first_reply_at) - new Date(t.first_inbound_at)) / 60000)) : null;
+    rows.push({
+      id: `t${t.id}`, at: new Date(t.first_inbound_at), kind: 'text', tone: 'text', title: personLabel(t.customer_name, t.customer_phone_number),
+      parts: [`${sourceLabel(t.source)} text`, mins == null ? ['waiting for a reply', 'miss'] : [`replied in ${mins < 90 ? `${mins} min` : `${Math.round(mins / 60)} h`}${t.first_reply_by_name ? ` by ${firstName(t.first_reply_by_name)}` : ''}`, 'text']],
+    });
+  });
+  jobs.forEach((j) => rows.push({
+    id: `j${j.id}`, at: new Date(j.jn_created), kind: 'job', tone: 'lead', title: cleanName(j.client_name, j.name),
+    parts: ['New job', j.lead_type || 'No lead type', j.jn_source_name && j.jn_source_name !== j.lead_type ? j.jn_source_name : null].filter(Boolean),
+  }));
+  return finishFeed(rows, tz, now, top);
+}
+
+// The activity feed: calls and texts from people already known, payments, review gains and notes on jobs.
+function shapeActivityFeed({ calls = [], threads = [], payments = [], reviews = [], notes = [] }, jobName, tz, now, top = 8) {
+  const rows = [];
+  calls.forEach((c) => rows.push({
+    id: `c${c.id}`, at: new Date(c.start_time), kind: 'call', tone: c.answered ? 'call' : 'miss',
+    title: c.answered ? `Call answered${num(c.duration) >= 60 ? ` · ${Math.round(num(c.duration) / 60)} min` : ''}` : (c.voicemail ? 'Missed call, voicemail' : 'Missed call'),
+    parts: [personLabel(c.customer_name, c.customer_phone_number), sourceLabel(c.source)],
+  }));
+  threads.forEach((t) => rows.push({
+    id: `t${t.id}:${t.last_inbound_at}`, at: new Date(t.last_inbound_at), kind: 'text', tone: 'text', title: `Text from ${personLabel(t.customer_name, t.customer_phone_number)}`,
+    parts: [t.last_direction === 'inbound' && t.last_preview ? `“${clip(t.last_preview, 70)}”` : 'Replied'],
+  }));
+  payments.forEach((p) => rows.push({ id: `p${p.id}`, at: new Date(p.jn_created), kind: 'pay', tone: 'pay', title: `${money(p.amount)} received`, parts: [jobName(p.job_id) || 'Payment'] }));
+  reviews.forEach((r) => rows.push({
+    id: `r${r.account_id}:${r.day}`, at: new Date(`${r.day}T12:00:00Z`), dayOnly: true, kind: 'star', tone: 'star',
+    title: r.gain === 1 ? 'New Google review' : `${r.gain} new Google reviews`, parts: [`${r.total} reviews`, `${Number(r.rating).toFixed(1)} stars`, r.name].filter(Boolean),
+  }));
+  const others = rows.length, room = Math.max(Math.ceil(top / 2), top - others);
+  notes.slice().sort((a, b) => new Date(b.at) - new Date(a.at)).slice(0, room)
+    .forEach((n) => rows.push({ id: `n${n.id}`, at: new Date(n.at), kind: 'note', tone: 'note', title: `Note on ${n.job}`, parts: [`${n.by ? `${firstName(n.by)}: ` : ''}${clip(n.text, 90)}`] }));
+  return finishFeed(rows, tz, now, top);
+}
+
+function finishFeed(rows, tz, now, top) {
+  return rows.filter((r) => !Number.isNaN(r.at.getTime())).sort((a, b) => b.at - a.at).slice(0, top).map((r) => ({
+    id: r.id, t: r.dayOnly ? new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'short', month: 'numeric', day: 'numeric' }).format(r.at) : timeLabel(r.at, tz, now),
+    at: r.dayOnly ? null : r.at.toISOString(), kind: r.kind, tone: r.tone, title: r.title, parts: r.parts, age: Math.max(0, Math.round((now - r.at) / 60000)),
+  }));
+}
+
+// One location's Google standing from its profiles' daily readings (lsa_account_reports rows, oldest first).
+// The headline profile is the one with the most reviews; gain = its change since the earliest reading in view.
+function shapeGoogle(readings) {
+  const by = new Map();
+  (readings || []).forEach((r) => { if (r.total_reviews != null) (by.get(r.account_id) || by.set(r.account_id, []).get(r.account_id)).push(r); });
+  const profiles = [...by.values()].map((list) => {
+    const first = list[0], last = list[list.length - 1], rises = [];
+    for (let i = 1; i < list.length; i += 1) {
+      const gain = num(list[i].total_reviews) - num(list[i - 1].total_reviews);
+      if (gain > 0) rises.push({ account_id: last.account_id, day: list[i].day, gain, total: num(list[i].total_reviews), rating: num(list[i].avg_rating), name: list[i].business_name });
+    }
+    return { name: last.business_name, reviews: num(last.total_reviews), rating: num(last.avg_rating), answered: last.phone_responsiveness == null ? null : Math.round(num(last.phone_responsiveness) * 100), gain: num(last.total_reviews) - num(first.total_reviews), since: first.day, rises };
+  }).sort((a, b) => b.reviews - a.reviews);
+  if (!profiles.length) return null;
+  const top = profiles[0];
+  return { name: top.name, reviews: top.reviews, rating: top.rating, answered: top.answered, gain: profiles.reduce((t, p) => t + p.gain, 0), since: top.since, profiles: profiles.length, rises: profiles.flatMap((p) => p.rises) };
+}
+
 const KNOWN_TYPES = ['inspection', 'monitor', 'demo', 'closeout'];
 const titleCase = (s) => String(s || '').replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
 
@@ -231,7 +321,7 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
   async function base(link) {
     return cached(`base:${link.id}`, TTL.base, async () => {
       const [locs, roles] = await Promise.all([
-        sbGet(`locations?id=in.(${link.location_ids.map(enc).join(',')})&select=id,name,location_type,logo_url,timezone`),
+        sbGet(`locations?id=in.(${link.location_ids.map(enc).join(',')})&select=id,name,location_type,logo_url,timezone,jn_location_id`),
         sbGet('app_roles?select=id,name'),
       ]);
       const ordered = link.location_ids.map((id) => (locs || []).find((l) => l.id === id)).filter(Boolean);
@@ -321,7 +411,15 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
         by: String(f.created_by_name || 'Team member').replace(/\s*\(.*?\)\s*/g, ' ').trim(),
         who: cleanName(job.client_name, job.name), loc: b.tagOf(job.location_id), room: '',
       }));
-      return { list, total: all.length, people: all.length ? people.size : 0, ids: new Set(list.map((p) => p.id)) };
+      const per = new Map();
+      all.forEach(({ f, job }) => {
+        const p = per.get(job.location_id) || per.set(job.location_id, { total: 0, people: new Set(), list: [] }).get(job.location_id);
+        p.total += 1; p.people.add(f.created_by_name || '?');
+        if (p.list.length < 6) p.list.push({ id: f.jnid, at: new Date(f.date_created * 1000).toISOString(), t: timeLabel(new Date(f.date_created * 1000), b.tz), by: String(f.created_by_name || 'Team member').replace(/\s*\(.*?\)\s*/g, ' ').trim(), who: cleanName(job.client_name, job.name) });
+      });
+      const shown = new Set(list.map((p) => p.id));
+      per.forEach((p) => p.list.forEach((x) => shown.add(x.id)));
+      return { list, total: all.length, people: all.length ? people.size : 0, ids: shown, per };
     });
   }
 
@@ -344,6 +442,87 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
       events: ev,
       photos: ph && { list: ph.list, total: ph.total, people: ph.people },
     };
+  }
+
+  // ── Expansion board data ──
+  const DAY = 86400e3;
+  const loc = (link) => `location_id=in.(${link.location_ids.map(enc).join(',')})`;
+  function feeds(link, b) {
+    return cached(`feeds:${link.id}`, 45e3, async () => {
+      const now = clock(), since = new Date(now - 7 * DAY).toISOString(), recent = new Date(now - 3 * DAY).toISOString();
+      const soft = (p) => p.catch((err) => { log('[board] feed part failed', err.message); return []; });
+      const [calls, threads, jobs, payments] = await Promise.all([
+        soft(sbGet(`calls?${loc(link)}&direction=eq.inbound&start_time=gte.${enc(since)}&order=start_time.desc&limit=600`
+          + '&select=id,location_id,start_time,answered,voicemail,first_call,source,customer_name,customer_phone_number,duration')),
+        soft(sbGet(`sms_conversations?${loc(link)}&last_inbound_at=gte.${enc(since)}&order=last_inbound_at.desc&limit=300`
+          + '&select=id,location_id,customer_name,customer_phone_number,source,first_inbound_at,first_reply_at,first_reply_by_name,last_inbound_at,last_direction,last_preview')),
+        soft(sbGet(`jobs?${loc(link)}&jn_created=gte.${enc(since)}&callrail_call_id=is.null&or=(is_active.is.null,is_active.eq.true)&order=jn_created.desc&limit=300`
+          + '&select=id,location_id,client_name,name,jn_created,lead_type,jn_source_name')),
+        soft(sbGet(`payments?${loc(link)}&jn_created=gte.${enc(recent)}&method_id=not.eq.-1&amount=gt.0&order=jn_created.desc&limit=300&select=id,location_id,job_id,amount,jn_created`)),
+      ]);
+      const jobIds = [...new Set(payments.map((p) => p.job_id).filter(Boolean))];
+      const named = jobIds.length ? await soft(sbGet(`jobs?id=in.(${jobIds.slice(0, 200).map(enc).join(',')})&select=id,client_name,name`)) : [];
+      const names = new Map(named.map((j) => [j.id, cleanName(j.client_name, j.name)]));
+      return { calls, threads, jobs, payments, recent, jobName: (id) => names.get(id) || '' };
+    });
+  }
+
+  // Notes written on the locations' jobs in JobNimbus over the last three days (JobNimbus files a note under its own location id).
+  function notes(link, b) {
+    return cached(`notes:${link.id}`, 90e3, async () => {
+      const byJn = new Map(b.locations.filter((l) => l.jn_location_id != null).map((l) => [String(l.jn_location_id), l.id]));
+      if (!byJn.size) return [];
+      const since = Math.floor((clock().getTime() - 3 * DAY) / 1000);
+      const filter = { must: [{ range: { date_created: { gte: since } } }, { term: { record_type_name: 'Note' } }, { terms: { 'location.id': [...byJn.keys()].map(Number) } }] };
+      const j = await jnFetch(`activities?size=400&sort_field=date_created&sort_direction=desc&filter=${enc(JSON.stringify(filter))}`);
+      return ((j && (j.activity || j.activities || j.results)) || []).map((a) => {
+        const lid = byJn.get(String(a.location && a.location.id)), text = String(a.note || '').replace(/@\S+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!lid || a.record_type_name !== 'Note' || !text || !a.primary || a.primary.type !== 'job') return null;
+        return { id: a.jnid, location_id: lid, at: new Date(a.date_created * 1000).toISOString(), job: cleanName(a.primary.name, a.primary.name), by: String(a.created_by_name || '').replace(/\s*\(.*?\)\s*/g, ' ').trim(), text };
+      }).filter(Boolean);
+    });
+  }
+
+  function google(link) {
+    return cached(`google:${link.id}`, 600e3, async () => {
+      const numbers = (await sbGet(`location_tracking_numbers?${loc(link)}&select=location_id,phone_norm`)) || [];
+      const norms = [...new Set(numbers.map((n) => n.phone_norm).filter(Boolean))];
+      if (!norms.length) return new Map();
+      const accounts = (await sbGet(`lsa_account_numbers?phone_norm=in.(${norms.map(enc).join(',')})&select=account_id,phone_norm`)) || [];
+      if (!accounts.length) return new Map();
+      const from = new Date(clock().getTime() - 30 * DAY).toISOString().slice(0, 10);
+      const rows = (await sbGet(`lsa_account_reports?account_id=in.(${accounts.map((a) => enc(a.account_id)).join(',')})&day=gte.${from}&order=day.asc&limit=5000`
+        + '&select=account_id,day,business_name,total_reviews,avg_rating,phone_responsiveness')) || [];
+      const locOf = new Map(numbers.map((n) => [n.phone_norm, n.location_id])), accLoc = new Map(accounts.map((a) => [String(a.account_id), locOf.get(a.phone_norm)]));
+      const out = new Map();
+      link.location_ids.forEach((id) => out.set(id, shapeGoogle(rows.filter((r) => accLoc.get(String(r.account_id)) === id))));
+      return out;
+    });
+  }
+
+  async function expansionData(link) {
+    const b = await base(link), now = clock(), c = localClock(now, b.tz);
+    const part = (p, fallback) => p.catch((err) => { log('[board] section failed', err.message); return fallback; });
+    const [st, fd, nt, gg, ph] = await Promise.all([
+      part(stats(link, b, c), null), part(feeds(link, b), null), part(notes(link, b), []), part(google(link), new Map()), part(photos(link, b, c), null),
+    ]);
+    const locations = b.locations.map((l) => {
+      const tz = b.tz, mine = (rows) => (rows || []).filter((r) => String(r.location_id) === l.id);
+      const s = (st || []).find((x) => x.id === l.id) || { key: b.tagOf(l.id), name: b.short.get(l.id).name, city: b.short.get(l.id).city, logo: l.logo_url ? `logo/${l.id}` : null, today: null, month: null };
+      const g = gg.get(l.id) || null, calls = fd ? mine(fd.calls) : [], threads = fd ? mine(fd.threads) : [], p = ph && ph.per && ph.per.get(l.id);
+      const known = (t) => t.first_inbound_at !== t.last_inbound_at;
+      return {
+        id: l.id, tab: tabLabel(l.name), brand: String(l.name || '').replace(/ of .+$/i, ''), city: s.city, logo: s.logo, today: s.today, month: s.month,
+        google: g && { name: g.name, reviews: g.reviews, rating: g.rating, answered: g.answered, gain: g.gain, since: g.since, profiles: g.profiles },
+        leads: shapeLeadFeed({ calls: calls.filter((x) => x.first_call), threads: threads.filter((t) => t.first_inbound_at && !known(t)), jobs: fd ? mine(fd.jobs) : [] }, tz, now),
+        activity: shapeActivityFeed({
+          calls: calls.filter((x) => !x.first_call && x.start_time >= fd.recent), threads: threads.filter((t) => known(t) && t.last_inbound_at >= fd.recent),
+          payments: fd ? mine(fd.payments) : [], reviews: g ? g.rises.filter((r) => r.day >= (fd ? fd.recent.slice(0, 10) : '')) : [], notes: mine(nt),
+        }, fd ? fd.jobName : () => '', tz, now),
+        photos: p ? { total: p.total, people: p.people.size, list: p.list } : { total: 0, people: 0, list: [] },
+      };
+    });
+    return { kind: 'expansion', name: link.name, tz: b.tz, now: now.toISOString(), dayLabel: c.dayLabel, monthLabel: c.monthLabel, locations };
   }
 
   // ── Images: shrunk once, kept in memory ──
@@ -386,7 +565,8 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
     return keep(key, { type: 'image/png', body });
   }
 
-  let page = null;
+  const pages = {};
+  const isExpansion = (link) => (link.config || {}).kind === 'expansion';
   function mount(app) {
     const guard = (fn) => async (req, res) => {
       try {
@@ -398,12 +578,13 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
         res.status(502).json({ error: 'The board could not load right now.' });
       }
     };
-    app.get('/board/:token', guard(async (req, res) => {
-      if (!page || process.env.NODE_ENV !== 'production') page = fs.readFileSync(path.join(__dirname, 'boardPage.html'), 'utf8');
-      res.set('Cache-Control', 'no-store').type('html').send(page);
+    app.get('/board/:token', guard(async (req, res, link) => {
+      const file = isExpansion(link) ? 'boardExpansionPage.html' : 'boardPage.html';
+      if (!pages[file] || process.env.NODE_ENV !== 'production') pages[file] = fs.readFileSync(path.join(__dirname, file), 'utf8');
+      res.set('Cache-Control', 'no-store').type('html').send(pages[file]);
     }));
     app.get('/board/:token/data', guard(async (req, res, link) => {
-      res.set('Cache-Control', 'no-store').json(await data(link));
+      res.set('Cache-Control', 'no-store').json(await (isExpansion(link) ? expansionData(link) : data(link)));
     }));
     const image = (load) => guard(async (req, res, link) => {
       const img = await load(link, String(req.params.id), req.query.l === '1');
@@ -414,7 +595,7 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
     app.get('/board/:token/logo/:id', image(logo));
   }
 
-  return { mount, loadLink, data };
+  return { mount, loadLink, data, expansionData };
 }
 
-module.exports = { createBoard, shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule, BOARD_COLUMNS, hiddenScreens, mapStages };
+module.exports = { createBoard, shortLocation, cleanName, roleOf, localClock, timeLabel, shapeStats, shapeJobs, shapeSchedule, BOARD_COLUMNS, hiddenScreens, mapStages, shapeLeadFeed, shapeActivityFeed, shapeGoogle, sourceLabel, tabLabel };
