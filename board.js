@@ -118,9 +118,12 @@ const BOARD_COLUMNS = [
   { name: 'Invoiced', statuses: ['Invoiced', 'In storage'], money: true },
   { name: 'Pending Payment', statuses: ['Pending Payment', 'Pending Payments', 'Payment Plan'], money: true },
 ];
-// Screens a board link may switch off in its config (`hide`).
-const HIDEABLE = ['schedule', 'board', 'map', 'photos'];
-const hiddenScreens = (cfg) => (Array.isArray(cfg && cfg.hide) ? HIDEABLE.filter((s) => cfg.hide.includes(s)) : []);
+// Screens a board link may switch off in its config (`hide`). A link that hides all of them hides none.
+const SCREENS = ['stats', 'schedule', 'board', 'map', 'photos'];
+function hiddenScreens(cfg) {
+  const hide = Array.isArray(cfg && cfg.hide) ? SCREENS.filter((s) => cfg.hide.includes(s)) : [];
+  return hide.length < SCREENS.length ? hide : [];
+}
 const LIVE_STATUSES = BOARD_COLUMNS.flatMap((c) => c.statuses);
 const CLOSED_STATUSES = ['Paid & Closed', 'Paid and Closed', 'Not Sold', 'Non-Opportunity', 'Attorney', 'Lost', 'Lost Sales'];
 
@@ -313,7 +316,7 @@ function createBoard({ sbGet, sbRpcJson, jnFetch, fetchBytes, sharp, log = () =>
     const part = (p, fallback) => p.catch((err) => { log('[board] section failed', err.message); return fallback; });
     const hide = hiddenScreens(link.config);
     const [st, sc, jb, ev, ph] = await Promise.all([
-      part(stats(link, b, c), null), hide.includes('schedule') ? Promise.resolve(null) : part(schedule(link, b, c), null), part(jobs(link, b), null), part(calls(link, b), []), part(photos(link, b, c), null),
+      hide.includes('stats') ? Promise.resolve(null) : part(stats(link, b, c), null), hide.includes('schedule') ? Promise.resolve(null) : part(schedule(link, b, c), null), part(jobs(link, b), null), part(calls(link, b), []), part(photos(link, b, c), null),
     ]);
     const cfg = link.config || {};
     return {

@@ -102,9 +102,10 @@ test('schedule: blocks, people in order of appearance, roles and standing demo t
   assert.deepStrictEqual(s.demoTeams, [['Aiden Gilman', 'Jace Gilman']]);
 });
 
-test('hide: a link can switch off screens, never Stats, and junk is ignored', () => {
+test('hide: a link can switch off screens, but never all of them, and junk is ignored', () => {
   const { hiddenScreens } = require('../board');
-  assert.deepEqual(hiddenScreens({ hide: ['board', 'schedule', 'stats', 'nope'] }), ['schedule', 'board']);
+  assert.deepEqual(hiddenScreens({ hide: ['board', 'schedule', 'stats', 'nope'] }), ['stats', 'schedule', 'board']);
+  assert.deepEqual(hiddenScreens({ hide: ['stats', 'schedule', 'board', 'map', 'photos'] }), []);
   assert.deepEqual(hiddenScreens({ hide: 'schedule' }), []);
   assert.deepEqual(hiddenScreens(null), []);
 });

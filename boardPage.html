@@ -778,7 +778,8 @@
   // the screen that comes next is kept ready; the others are dropped until their turn approaches.
   // A board link can switch screens off (the data's `hide`): their tabs go and the rotation skips them.
   function setHidden(hide) {
-    var order = ALL_SCREENS.filter(function (s) { return s === 'stats' || hide.indexOf(s) < 0; });
+    var order = ALL_SCREENS.filter(function (s) { return hide.indexOf(s) < 0; });
+    if (!order.length) order = ALL_SCREENS.slice();
     if (order.join() === ORDER.join()) return;
     ORDER = order;
     ALL_SCREENS.forEach(function (s) {
@@ -786,7 +787,7 @@
       document.getElementById('tab-' + s).hidden = off;
       if (off) { el.className = 'screen gone'; el.setAttribute('aria-hidden', 'true'); }
     });
-    if (ORDER.indexOf(current) < 0 && booted) show('stats', true);
+    if (ORDER.indexOf(current) < 0 && booted) show(ORDER[0], true);
   }
   var arrangeTimer = null, KEEP_ALL = /[?&]keep=all/.test(location.search);
   function arrange() {
@@ -934,7 +935,7 @@
 
   fit();
   var startAt = location.hash.replace('#', '');
-  show(ORDER.indexOf(startAt) >= 0 ? startAt : 'stats', true);
+  show(ORDER.indexOf(startAt) >= 0 ? startAt : 'stats', true);   // a link that hides Stats moves on with its first data
   tick(); refresh();
   setInterval(refresh, 30000);
   setInterval(tick, 5000);
