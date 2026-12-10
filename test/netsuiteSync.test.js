@@ -127,3 +127,14 @@ test('parseRestBody: return=minimal writes answer with an empty body, which must
   assert.deepEqual(parseRestBody('[{"id":"x"}]'), [{ id: 'x' }]);
   assert.equal(parseRestBody('null'), null);
 });
+
+test('buildMap: a confirmed pick beats an exact name match (American Packout of Phoenix books on Arizona, 287)', () => {
+  const locations = [{ id: 'p1', name: 'American Packout of Phoenix', status: 'active', location_type: 'Contents', jobs: 352 }];
+  const subsidiaries = [
+    { id: '186', name: 'American Packout of Phoenix', isinactive: 'F', iselimination: 'F' },
+    { id: '287', name: 'American Packout of Arizona', isinactive: 'F', iselimination: 'F' },
+  ];
+  const { map, subsidiaries: subs } = buildMap(locations, subsidiaries);
+  assert.deepEqual(map, [{ subsidiary_id: 287, subsidiary_name: 'American Packout of Arizona', vertical: 'Contents', location_id: 'p1' }]);
+  assert.deepEqual(subs.map((s) => s.subsidiary_id), [287]);
+});

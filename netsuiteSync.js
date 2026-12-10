@@ -31,6 +31,11 @@ const CONFIRMED = {
   '24 Hour Flood Pros of Flagstaff': { name: '24 Hour Flood Pros of Northern Arizona' },
   'American Packout of Utah': { name: 'American Packout of Salt Lake City' },
   'American Fire and Flood of Long Island': { id: 290 },
+  // One business, three names (2026-12-10, TJ Morgan): DryOps and Power BI say Phoenix, the
+  // EBITDA report says Arizona, it has also been Salt River Contents. Its books are on
+  // "American Packout of Arizona" (287, under Salt River Restoration); "American Packout of
+  // Phoenix" (186) exists in NetSuite but has no postings, so the exact name match was empty.
+  'American Packout of Phoenix': { id: 287 },
 };
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
