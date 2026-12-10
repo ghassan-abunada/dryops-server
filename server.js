@@ -7577,6 +7577,15 @@ require('./workAuth')(app, {
   jnGetContact: (id) => jnGetJson(`contacts/${encodeURIComponent(id)}`),
 });
 
+// Documents made from a template (templateDocs.js): On Site › Documents › + › New from template. The location's
+// templates filled in with the job, signed on the phone when the template calls for it, filed like the work authorization.
+require('./templateDocs')(app, {
+  requireAuth, loadActor: intake.loadActor, sbGet, sbInsert, sbPatch, jnUploadFile, PDFDocument,
+  SUPABASE_URL, SUPABASE_SERVICE_KEY, RESEND_API_KEY, EMAIL_FROM,
+  FILE_LINK_SECRET: (process.env.FILE_LINK_SECRET || JN_WEBHOOK_TOKEN || '').trim(),
+  jnGetContact: (id) => jnGetJson(`contacts/${encodeURIComponent(id)}`),
+});
+
 require('./wyhAi')(app, {
   SUPABASE_URL, SUPABASE_SERVICE_KEY,
   jnGet: jnGetJson, jnFetchUpdatedSince, jnListJobImages, jnDownloadFile, refreshJobByJnId: jobSync.refreshJobByJnId,
