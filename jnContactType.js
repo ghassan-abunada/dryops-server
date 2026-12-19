@@ -4,22 +4,24 @@
 // those workflows can be renamed or removed in JobNimbus at any time, so the
 // name is always picked from the account's own list, never assumed.
 //
-// Order: a contact workflow named like the job type, then "Mitigation", then
-// "Customer", then the first active contact workflow. null = the account lists
+// Owner rule 2026-12-19: every new contact is a "Contact Record", whatever the
+// job type. Only if the account has no such workflow: "Customer", then the
+// first active contact workflow other than Subcontractor. null = the account lists
 // none (or the settings could not be read): send no record_type_name and let
 // JobNimbus use its default.
 
-const PREFERRED = ['Mitigation', 'Customer'];
+const PREFERRED = ['Contact Record', 'Customer'];
 
 function pickContactType(workflows, jobType) {
   const active = (Array.isArray(workflows) ? workflows : [])
     .filter((w) => w && w.object_type === 'contact' && w.active !== false && String(w.name || '').trim());
   const find = (name) => active.find((w) => w.name.trim().toLowerCase() === String(name || '').trim().toLowerCase());
-  for (const name of [jobType, ...PREFERRED]) {
+  for (const name of PREFERRED) {
     const hit = name && find(name);
     if (hit) return hit.name.trim();
   }
-  return active.length ? active[0].name.trim() : null;
+  const other = active.find((w) => w.name.trim().toLowerCase() !== 'subcontractor');
+  return other ? other.name.trim() : null;
 }
 
 // The new contact's status in that workflow: "Lead" when the workflow has it
