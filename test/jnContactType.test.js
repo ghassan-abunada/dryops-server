@@ -5,14 +5,15 @@ const { pickContactType, contactStatus, isInvalidContactType } = require('../jnC
 
 const wf = (name, object_type = 'contact', active = true) => ({ name, object_type, active });
 
-test('the job type wins when it is a contact workflow', () => {
-  assert.strictEqual(pickContactType([wf('Customer'), wf('Mitigation')], 'mitigation'), 'Mitigation');
-  assert.strictEqual(pickContactType([wf('Contents'), wf('Customer')], 'Contents'), 'Contents');
+test('always Contact Record when the account has it', () => {
+  assert.strictEqual(pickContactType([wf('Mitigation'), wf('Contact Record'), wf('Subcontractor')], 'Mitigation'), 'Contact Record');
+  assert.strictEqual(pickContactType([wf('Contents'), wf('contact record')], 'Contents'), 'contact record');
 });
 
-test('a renamed or removed Mitigation contact type falls back', () => {
-  assert.strictEqual(pickContactType([wf('Mitigation', 'job'), wf('Customer')], 'Mitigation'), 'Customer');
-  assert.strictEqual(pickContactType([wf('Mitigation', 'contact', false), wf('Homeowner')], 'Mitigation'), 'Homeowner');
+test('without Contact Record: Customer, then any but Subcontractor', () => {
+  assert.strictEqual(pickContactType([wf('Mitigation'), wf('Customer')], 'Mitigation'), 'Customer');
+  assert.strictEqual(pickContactType([wf('Subcontractor'), wf('Homeowner')], 'Mitigation'), 'Homeowner');
+  assert.strictEqual(pickContactType([wf('Subcontractor')], 'Mitigation'), null);
 });
 
 test('no contact workflows → null (send no type)', () => {

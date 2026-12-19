@@ -785,11 +785,11 @@ module.exports = function mountSms(app, deps) {
       let jnContactId = null, jnError = null;
       if (job.jn_id && jnSendJson) {
         const baseName = `${first} ${last}`.trim();
-        let contactType = job.record_type || 'Mitigation';
+        let contactType = 'Contact Record'; // owner rule 2026-12-19: every new contact
         for (let attempt = 0, n = 0; attempt < 6 && !jnContactId; attempt++) {
           const displayName = n === 0 ? baseName : `${baseName} (${n + 1})`;
           const r = await jnSendJson('POST', 'contacts', {
-            record_type_name: contactType || undefined, status_name: contactType ? 'Lead' : undefined,
+            record_type_name: contactType || undefined, status_name: contactType ? 'New' : undefined,
             display_name: displayName, first_name: first || undefined, last_name: last || undefined,
             mobile_phone: phone, email: email || undefined,
             location: jnLocId ? { id: jnLocId } : undefined,
