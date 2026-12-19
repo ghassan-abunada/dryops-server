@@ -23,6 +23,7 @@
 const crypto = require('crypto');
 const { deliver, notifyChannels, channelLocationIds } = require('./notify');
 const testingIntake = require('./intakeTesting');
+const { pickContactType, contactStatus, isInvalidContactType } = require('./jnContactType');
 const {
   isTestingRecordType, normalizeTestTypes, testingServiceMinutes, formatTestTypes,
   testingAbbrFor, testingNameCandidates, testingLeadType, testingOwnersForIntake, testingNoteLines,
@@ -584,10 +585,13 @@ module.exports = function mountIntake(app, deps) {
       let name = await pickFreeName('contacts', 'display_name', candidates, usedNames);
       if (!name) throw httpError(409, 'JN_CONTACT', `Every name variant of "${base}" already exists in JobNimbus`);
       if (name !== candidates[0]) warnings.push('NAME_FALLBACK_USED');
-      const contactType = workflowId(settings, 'contact', body.record_type) ? body.record_type : 'Mitigation';
+      // The account's own contact type (JobNimbus rejects one it does not have).
+      let contactType = pickContactType(settings.workflows, body.record_type);
+      let typeWorkflows = settings.workflows;
+      let retriedType = false;
       for (let attempt = 0; attempt < 5 && !contactJnId; attempt++) {
         const payload = {
-          record_type_name: contactType, status_name: 'Lead',
+          record_type_name: contactType || undefined, status_name: contactStatus(typeWorkflows, contactType),
           display_name: name,
           first_name: titleCase(c.first_name), last_name: titleCase(c.last_name),
           company: isCommercial ? titleCase(c.business_name) : '',
@@ -604,6 +608,17 @@ module.exports = function mountIntake(app, deps) {
         const r = await jnWrite('POST', 'contacts', payload);
         if (r.ok && r.body && (r.body.jnid || r.body.id)) { contactJnId = String(r.body.jnid || r.body.id); contactDisplayName = name; createdContact = true; break; }
         const msg = jnErr(r);
+        if (r.status < 500 && isInvalidContactType(msg) && !retriedType) {
+          // The contact types changed in JobNimbus since the settings were cached:
+          // read them again, and send no type at all if the pick is the same.
+          retriedType = true;
+          const fresh = await jnAccountSettings(true).catch(() => null);
+          const next = fresh ? pickContactType(fresh.workflows, body.record_type) : null;
+          warn(rid, 'contact type rejected', contactType, '→', next && next !== contactType ? next : '(none)');
+          contactType = next && next !== contactType ? next : null;
+          if (fresh) typeWorkflows = fresh.workflows;
+          continue;
+        }
         if (r.status < 500 && DUP_NAME_RE.test(msg)) {
           usedNames.add(name);
           const next = await pickFreeName('contacts', 'display_name', candidates, usedNames);
@@ -677,7 +692,7 @@ module.exports = function mountIntake(app, deps) {
       const cname = await pickFreeName('contacts', 'display_name', nameCandidates(cb, clean(loc.contact_name_suffix), abbr)).catch(() => null);
       if (cname) {
         const r = await jnWrite('POST', 'contacts', {
-          record_type_name: workflowId(settings, 'contact', body.record_type) ? body.record_type : 'Mitigation', status_name: 'Lead',
+          record_type_name: contactType || undefined, status_name: contactStatus(typeWorkflows, contactType),
           display_name: cname, first_name: titleCase(body.caller.first_name), last_name: titleCase(body.caller.last_name),
           mobile_phone: normPhone(body.caller.phone) || undefined, email: clean(body.caller.email) || undefined,
           location: { id: jnLocId }, owners: owners.length ? owners : undefined,

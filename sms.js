@@ -785,10 +785,11 @@ module.exports = function mountSms(app, deps) {
       let jnContactId = null, jnError = null;
       if (job.jn_id && jnSendJson) {
         const baseName = `${first} ${last}`.trim();
-        for (let attempt = 0; attempt < 5 && !jnContactId; attempt++) {
-          const displayName = attempt === 0 ? baseName : `${baseName} (${attempt + 1})`;
+        let contactType = job.record_type || 'Mitigation';
+        for (let attempt = 0, n = 0; attempt < 6 && !jnContactId; attempt++) {
+          const displayName = n === 0 ? baseName : `${baseName} (${n + 1})`;
           const r = await jnSendJson('POST', 'contacts', {
-            record_type_name: job.record_type || 'Mitigation', status_name: 'Lead',
+            record_type_name: contactType || undefined, status_name: contactType ? 'Lead' : undefined,
             display_name: displayName, first_name: first || undefined, last_name: last || undefined,
             mobile_phone: phone, email: email || undefined,
             location: jnLocId ? { id: jnLocId } : undefined,
@@ -797,6 +798,9 @@ module.exports = function mountSms(app, deps) {
           });
           if (r.ok && r.body && (r.body.jnid || r.body.id)) { jnContactId = String(r.body.jnid || r.body.id); break; }
           const msg = (r.body && (r.body.message || r.body.error)) || r.text || '';
+          // JobNimbus has no contact type by that name: send none (its default).
+          if (contactType && /invalid record_type_name/i.test(msg)) { contactType = null; continue; }
+          n++;
           if (!DUP_NAME_RE.test(msg)) { jnError = `JobNimbus ${r.status}: ${String(msg).slice(0, 200)}`; break; }
         }
         if (!jnContactId && !jnError) jnError = 'Every name variant already exists in JobNimbus';
