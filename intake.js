@@ -564,6 +564,11 @@ module.exports = function mountIntake(app, deps) {
     let contactJnId = body.link_contact_jn_id ? String(body.link_contact_jn_id) : null;
     let contactDisplayName = null;
     let createdContact = false;
+    // The account's own contact type (JobNimbus rejects one it does not have).
+    // Declared here, not in the new-contact branch: step 6 (the caller contact)
+    // uses it too, also when the homeowner is a linked contact.
+    let contactType = pickContactType(settings.workflows, body.record_type);
+    let typeWorkflows = settings.workflows;
     const c = body.contact || {};
     const isCommercial = body.property_type === 'commercial';
     let base = isCommercial ? titleCase(c.business_name) : `${titleCase(c.first_name)} ${titleCase(c.last_name)}`.trim();
@@ -585,9 +590,6 @@ module.exports = function mountIntake(app, deps) {
       let name = await pickFreeName('contacts', 'display_name', candidates, usedNames);
       if (!name) throw httpError(409, 'JN_CONTACT', `Every name variant of "${base}" already exists in JobNimbus`);
       if (name !== candidates[0]) warnings.push('NAME_FALLBACK_USED');
-      // The account's own contact type (JobNimbus rejects one it does not have).
-      let contactType = pickContactType(settings.workflows, body.record_type);
-      let typeWorkflows = settings.workflows;
       let retriedType = false;
       for (let attempt = 0; attempt < 5 && !contactJnId; attempt++) {
         const payload = {
