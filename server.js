@@ -4795,6 +4795,7 @@ async function joinVisit(visitId, profileId) {
   } catch (e) {
     // The schedule's double-booking guard (VS001) still applies to a join.
     const m = /Already booked[^"\\]*/.exec(String(e.message || ''));
+    if (/On time off: /.test(String(e.message || ''))) return { status: 409, body: { error: 'You are on time off that day. Cancel it in Schedule › Time off, then join.', code: 'BOOKED' } };
     return { status: 409, body: { error: m ? `${m[0].trim()} — ask dispatch to move that visit, then join.` : 'Could not join this visit.', code: m ? 'BOOKED' : undefined } };
   }
   syncVisitJnTask(visitId, { actorId: profileId }).catch(() => {});
@@ -7487,6 +7488,10 @@ require('./sms')(app, {
 // ── Owner call backs through CallRail (see callbacks.js) ────────────────────
 // POST /calls/:id/callback: CallRail rings the owner's phone, then the caller.
 require('./callbacks')(app, { requireAuth, sbGet, sbUpsert, callrailApi, callrailApiWrite, callrailAccountsFor, CALLRAIL_ACCOUNT_IDS });
+
+// ── Time off requests: tell the owners / the person (see timeOff.js) ────────
+// POST /time-off/:id/notify, called by the app after its RPC.
+require('./timeOff')(app, { requireAuth, sbGet, sbPatch, push: pushSender, sendEmail, escapeHtml, UUID_RE, WEB_APP_URL, SUPABASE_URL, SUPABASE_SERVICE_KEY });
 
 // ── @Mentions → DryOps notifications (see mentions.js) ──────────────────────
 // Reads every new JobNimbus activity once a minute, matches "@FirstLast" to
