@@ -12,14 +12,17 @@
 // GET /admin/mentions/poll?dryrun=1 — run one pass without writing (admins).
 // Schema: DryOps supabase/add_mentions.sql.
 
+const { decodeEntities } = require('./entities');
+
 const POLL_MS = Number(process.env.MENTIONS_POLL_MS) || 60 * 1000;
 const OVERLAP_SECS = 120;           // re-read the last 2 min each pass (JN indexes with a small delay)
 const FIRST_RUN_LOOKBACK_SECS = 15 * 60;
-const MENTION_RE = /(^|[\s(>,;:])@([A-Za-z0-9][A-Za-z0-9_.'-]*)/g;
+const MENTION_RE = /(^|[\s(<>"',;:])@([A-Za-z0-9][A-Za-z0-9_.'-]*)/g;
 const SYSTEM_TYPES = new Set(['Job Modified', 'Job Created', 'Status Changed', 'Job Status Changed', 'Task Created', 'Task Completed', 'Attachment deleted', 'Automation']);
 
 function plain(s) {
-  return String(s || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/[ \t]+/g, ' ').trim();
+  // Tags first: a decoded "<" is something a person typed.
+  return decodeEntities(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/[ \t]+/g, ' ').trim();
 }
 
 /** Lower-cased handles mentioned in a note ("@AliZayyad." → "alizayyad"). */
@@ -191,3 +194,4 @@ module.exports = function mentions(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, re
 };
 
 module.exports.handlesIn = handlesIn;
+module.exports.plain = plain;
