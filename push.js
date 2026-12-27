@@ -8,6 +8,8 @@
 // DeviceNotRegistered, and with PUSH_DRYRUN=1 logs who would get what instead
 // of sending (call-alert rollout).
 
+const { decodeEntities } = require('./entities');
+
 const EXPO_SEND = 'https://exp.host/--/api/v2/push/send';
 const BATCH = 100;
 
@@ -49,7 +51,12 @@ function createPush({ SUPABASE_URL, SUPABASE_SERVICE_KEY, sbGet, fetchImpl, env 
 
   /** Send ready-made Expo messages ({ to, title, body, data, sound }). Returns how many were accepted. */
   async function send(messages, tag = 'push') {
-    const list = (messages || []).filter((m) => m && m.to);
+    // A lock screen shows text as is: no push leaves with a raw "&amp;", whichever feature wrote it.
+    const list = (messages || []).filter((m) => m && m.to).map((m) => ({
+      ...m,
+      ...(typeof m.title === 'string' ? { title: decodeEntities(m.title) } : {}),
+      ...(typeof m.body === 'string' ? { body: decodeEntities(m.body) } : {}),
+    }));
     if (!list.length) return 0;
     if (dryrun()) {
       log.log(`[push] DRYRUN ${tag}: ${list.length} message(s)`, list.map((m) => ({ to: m.to.slice(0, 28), title: m.title, body: m.body, data: m.data })));
