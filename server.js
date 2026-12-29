@@ -3503,7 +3503,9 @@ app.post('/invite-user', requireAuth, requireAdmin, async (req, res) => {
   }
 });
 
-// ── Create a user manually (admin/owner only) ────────────────────────────────
+// ── Create a user manually (admin ONLY — requireStrictAdmin) ─────────────────
+// It takes any role (admin included) and any location, so owners must not reach
+// it; they add technicians through /invite-user, which checks both.
 // Creates a confirmed Supabase account with an auto-generated temp password and
 // sets the profile's role + locations directly (no email round-trip). Returns
 // the temp password once so the admin can relay it; the user changes it on first
@@ -3515,7 +3517,7 @@ function genTempPassword() {
   return crypto.randomBytes(12).toString('base64').replace(/[+/=]/g, '').slice(0, 16) + 'A9';
 }
 
-app.post('/admin/create-user', requireAuth, requireAdmin, async (req, res) => {
+app.post('/admin/create-user', requireAuth, requireStrictAdmin, async (req, res) => {
   const { email, full_name, role, location_id, location_name, location_ids, location_names, app_role_id } = req.body;
   if (!email) return res.status(400).json({ error: 'email is required' });
   const allowedRoles = ['owner', 'technician', 'technician_2', 'executive', 'expansion_manager', 'admin'];
