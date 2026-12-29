@@ -8,6 +8,7 @@ const jnScope = require('./jnScope');
 const { descriptionCol, clientPhoneCol } = require('./jobSync');
 const { storageCols } = require('./storage');
 const jobPdf = require('./jobPdf');
+const { clearDeleted } = require('./finSweep');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -2512,9 +2513,9 @@ app.get('/admin/jobs/deletion-sweep', requireAuth, requireAdmin, (req, res) => {
 //      columns differ, is re-upserted from the JN record (same row shape as
 //      the reconcile — invoiceRowFromJN / paymentRowFromJN).
 //   3. candidates = local − JN. Each is confirmed with a direct GET and ONLY a
-//      404 counts as deleted; confirmed rows are deleted. No archive — these
-//      rows hold no app-authored data and are fully reconstructible from JN.
-// Caps are last-resort brakes, like the jobs sweep.
+//      404 counts as deleted; confirmed rows are copied to
+//      public.deleted_financials (supabase_deleted_financials.sql), then
+//      deleted, at most maxDelete a run. The rules live in finSweep.js.
 const FIN_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 // Cents (or null) — so 1234.5 vs "1234.50" vs 1234.499999 compare equal.
@@ -2628,35 +2629,36 @@ async function sweepFinancialTable(table) {
     // 3. Deletions: local − JN, each confirmed by a direct GET (404 only).
     const candidates = local.map(r => r.jn_id).filter(id => id && !jn.has(id));
     console.log(`[${cfg.tag}] ${local.length} local, ${jn.size} in JN, healed ${healRows.length} (${inserted} new), ${candidates.length} delete candidates`);
-    const confirmed = [];
-    let skipped = 0;
-    for (const id of candidates.slice(0, cfg.verifyCap)) {
-      const r = await fetch(`${JN_BASE}${cfg.getPath(id)}`, {
+    const inIds = ids => encodeURIComponent(ids.map(id => `"${id}"`).join(','));
+    const { deleted, skipped, remaining, deletedIds } = await clearDeleted({
+      candidates, liveIds: [...jn.keys()], localCount: local.length,
+      maxDelete: cfg.maxDelete, verifyCap: cfg.verifyCap,
+      warn: msg => console.warn(`[${cfg.tag}] ${msg}`),
+      getStatus: async id => (await fetch(`${JN_BASE}${cfg.getPath(id)}`, {
         headers: { Authorization: `bearer ${JN_TOKEN}`, Accept: 'application/json' },
-      });
-      if (r.status === 404) confirmed.push(id);
-      else { skipped++; if (!r.ok) console.warn(`[${cfg.tag}] ${id} verify got ${r.status} — skipped`); }
-      await new Promise(t => setTimeout(t, 100)); // gentle on the JN API
-    }
-    if (confirmed.length > cfg.maxDelete) {
-      throw new Error(`${confirmed.length} confirmed deletions exceeds cap ${cfg.maxDelete} — aborting, investigate before raising the cap`);
-    }
-    let deleted = 0;
-    for (let i = 0; i < confirmed.length; i += 50) {
-      const chunk = confirmed.slice(i, i + 50);
-      const inList = encodeURIComponent(chunk.map(id => `"${id}"`).join(','));
-      const dr = await fetch(`${SUPABASE_URL}/rest/v1/${table}?jn_id=in.(${inList})`, {
-        method: 'DELETE', headers: { ...sbHeaders, Prefer: 'return=minimal' },
-      });
-      if (!dr.ok) throw new Error(`${table} delete ${dr.status} ${(await dr.text()).slice(0, 200)}`);
-      deleted += chunk.length;
-    }
-    if (deleted) console.log(`[${cfg.tag}] deleted ${deleted}: ${confirmed.join(',')}`);
+      })).status,
+      fetchRows: ids => sbSelect(table, `select=*&jn_id=in.(${inIds(ids)})`),
+      archive: async rows => {
+        const ar = await fetch(`${SUPABASE_URL}/rest/v1/deleted_financials?on_conflict=kind,jn_id`, {
+          method: 'POST',
+          headers: { ...sbHeaders, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
+          body: JSON.stringify(rows.map(r => ({ kind: table, jn_id: r.jn_id, record: r, deleted_at: new Date().toISOString() }))),
+        });
+        if (!ar.ok) throw new Error(`${table} archive ${ar.status} ${(await ar.text()).slice(0, 200)}`);
+      },
+      remove: async ids => {
+        const dr = await fetch(`${SUPABASE_URL}/rest/v1/${table}?jn_id=in.(${inIds(ids)})`, {
+          method: 'DELETE', headers: { ...sbHeaders, Prefer: 'return=minimal' },
+        });
+        if (!dr.ok) throw new Error(`${table} delete ${dr.status} ${(await dr.text()).slice(0, 200)}`);
+      },
+    });
+    if (deleted) console.log(`[${cfg.tag}] deleted ${deleted}: ${deletedIds.join(',')}`);
 
-    console.log(`[${cfg.tag}] done — healed ${healRows.length}, deleted ${deleted}, skipped ${skipped} unconfirmed`);
+    console.log(`[${cfg.tag}] done — healed ${healRows.length}, deleted ${deleted}, skipped ${skipped} unconfirmed, ${remaining} left for the next run`);
     cfg.last = {
       phase: 'done', local: local.length, jn: jn.size, healed: healRows.length, inserted,
-      candidates: candidates.length, deleted, skipped, at: new Date().toISOString(),
+      candidates: candidates.length, deleted, skipped, remaining, at: new Date().toISOString(),
     };
   } catch (err) {
     console.error(`[${cfg.tag}] failed:`, err.message);
