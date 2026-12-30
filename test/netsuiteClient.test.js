@@ -44,3 +44,47 @@ test('suiteql posts transient JSON and raises only the NetSuite detail', async (
     await assert.rejects(c.suiteql({ accountId: '6554817', secrets, q: 'SELECT 1' }), /NetSuite 401: Invalid login attempt\./);
   } finally { global.fetch = orig; }
 });
+
+test('suiteql tries a 429 again and never runs more than MAX_CONCURRENT at once', async () => {
+  const orig = global.fetch;
+  let live = 0, peak = 0, n = 0;
+  global.fetch = async () => {
+    live += 1; peak = Math.max(peak, live); n += 1;
+    const mine = n;
+    await new Promise((r) => setTimeout(r, 5));
+    live -= 1;
+    if (mine === 1) return { ok: false, status: 429, json: async () => ({ 'o:errorDetails': [{ detail: 'Concurrent request limit exceeded.' }] }) };
+    return { ok: true, status: 200, json: async () => ({ items: [{ n }] }) };
+  };
+  try {
+    const outs = await Promise.all([1, 2, 3, 4, 5].map(() => c.suiteql({ accountId: '6554817', secrets, q: 'SELECT 1', retryWaits: [0, 0] })));
+    assert.equal(outs.length, 5);
+    assert.ok(peak <= c.MAX_CONCURRENT, `peak ${peak}`);
+    assert.equal(n, 6, `the refused one was asked again (n=${n})`);
+  } finally { global.fetch = orig; }
+});
+
+test('suiteql gives up after the retries and other errors are not retried', async () => {
+  const orig = global.fetch;
+  let n = 0;
+  global.fetch = async () => { n += 1; return { ok: false, status: 400, json: async () => ({ 'o:errorDetails': [{ detail: 'Invalid search query.' }] }) }; };
+  try {
+    await assert.rejects(c.suiteql({ accountId: '6554817', secrets, q: 'SELECT 1', retryWaits: [0, 0] }), /NetSuite 400/);
+    assert.equal(n, 1);
+  } finally { global.fetch = orig; }
+});
+
+test('suiteqlAll reads every page', async () => {
+  const orig = global.fetch;
+  global.fetch = async (url) => {
+    const offset = Number(new URL(url).searchParams.get('offset'));
+    const left = 2300 - offset;
+    return { ok: true, status: 200, json: async () => ({ items: Array.from({ length: Math.min(1000, left) }, (_, i) => ({ i: offset + i })), hasMore: left > 1000 }) };
+  };
+  try {
+    const out = await c.suiteqlAll({ accountId: '6554817', secrets, q: 'SELECT 1' });
+    assert.equal(out.items.length, 2300); assert.equal(out.truncated, false);
+    const cut = await c.suiteqlAll({ accountId: '6554817', secrets, q: 'SELECT 1', maxRows: 2000 });
+    assert.equal(cut.items.length, 2000); assert.equal(cut.truncated, true);
+  } finally { global.fetch = orig; }
+});
