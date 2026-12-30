@@ -785,7 +785,7 @@ const TOOLS = [
       const dates = payments.map(p => String(p.jn_created).slice(0, 10)).sort();
       const from = addDays(dates[0], -BANK.BEFORE_DAYS);
       const to = minDay(addDays(dates[dates.length - 1], BANK.AFTER_DAYS), ctx.today);
-      const { lines, truncated } = await moneyInLines(ctx, subs, from, to);
+      const { lines, truncated, merged } = await moneyInLines(ctx, subs, from, to);
       const pays = payments.map(p => ({ job_id: job.id, job_name: job.name, job_number: job.number, customer: job.client_name, amount: num(p.amount), date: String(p.jn_created).slice(0, 10) }));
       const m = BANK.matchPayments(pays, BANK.receiptsFrom(lines), { today: ctx.today });
       // Nothing matched: show what NetSuite holds under the customer's name, any
@@ -796,7 +796,7 @@ const TOOLS = [
       if (keys.length && m.payments.some(r => r.status === 'not_found')) {
         const k = keys[0].replace(/[^A-Z]/g, '');
         try {
-          const got = await ctx.netsuite(`SELECT t.id, t.tranid, t.type, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS d, t.memo, BUILTIN.DF(tl.entity) AS entity, a.accountsearchdisplayname AS account, a.accttype, tal.amount ${NS_BASE} WHERE tal.posting = 'T' AND tl.subsidiary IN (${subs.join(',')}) AND t.trandate >= TO_DATE('${addDays(from, -23)}', 'YYYY-MM-DD') AND t.trandate <= TO_DATE('${to}', 'YYYY-MM-DD') AND (UPPER(BUILTIN.DF(tl.entity)) LIKE '%${k}%' OR UPPER(t.memo) LIKE '%${k}%' OR UPPER(tl.memo) LIKE '%${k}%')`);
+          const got = await ctx.netsuite(`SELECT t.id, t.tranid, t.type, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS d, t.memo, BUILTIN.DF(tl.entity) AS entity, a.accountsearchdisplayname AS account, a.accttype, tal.amount ${NS_BASE} WHERE tal.posting = 'T' AND tl.subsidiary IN (${(await withMergedBooks(ctx, subs)).ids.join(',')}) AND t.trandate >= TO_DATE('${addDays(from, -23)}', 'YYYY-MM-DD') AND t.trandate <= TO_DATE('${to}', 'YYYY-MM-DD') AND (UPPER(BUILTIN.DF(tl.entity)) LIKE '%${k}%' OR UPPER(t.memo) LIKE '%${k}%' OR UPPER(tl.memo) LIKE '%${k}%')`);
           byName = { searched_for: k, lines: got.slice(0, 14).map(l => ({ date: l.d, type: l.type, number: l.tranid || null, account: l.account, account_type: l.accttype, amount: money(num(l.amount)), who: l.entity || null, memo: l.memo ? String(l.memo).slice(0, 120) : null })), lines_total: got.length };
         } catch (err) { console.error('[dory] netsuite name search:', err.message); byName = { searched_for: k, could_not_search: true }; }
       }
@@ -804,6 +804,7 @@ const TOOLS = [
         data: {
           job: job.name, number: job.number, books: map.map(x => x.subsidiary_name), payments: m.payments, ...(byName ? { netsuite_entries_by_customer_name: byName } : {}),
           ...(truncated ? { note: 'NetSuite returned more entries than could be read; a match may have been missed.' } : {}),
+          ...(merged && merged.length ? { merged_books_included: `Also searched the books merged into these (NetSuite ids ${merged.join(', ')}), where NetSuite still files the merged location's entries.` } : {}),
           caution: 'Statuses: in_bank (amount and customer on a bank entry), likely_in_bank (see reason), received_not_deposited (in NetSuite, not in a bank account yet), not_found, too_recent. Not found is NOT proof the money is missing: the deposit may not be entered yet, or may carry neither the amount nor the name. NetSuite is the books, not the bank statement.',
         },
         sources: [{ kind: 'job', id: job.id, label: job.name || 'Job' }, { kind: 'definition', label: `Checked live in NetSuite: money-in entries (deposits and their lines, customer payments, cash sales) in this location's books, from ${BANK.BEFORE_DAYS} days before to ${BANK.AFTER_DAYS} days after JobNimbus recorded each payment.` }],
@@ -859,7 +860,7 @@ const TOOLS = [
         for (const j of (await ctx.db.get(`jobs?id=in.(${jobIds.slice(k, k + 150).join(',')})&select=id,name,number,client_name`)) || []) jobs.set(String(j.id), j);
       }
       const nsFrom = addDays(payFrom, -BANK.BEFORE_DAYS), nsTo = minDay(addDays(end, BANK.AFTER_DAYS), ctx.today);
-      const { lines, truncated } = await moneyInLines(ctx, subIds, nsFrom, nsTo, 20000);
+      const { lines, truncated, merged } = await moneyInLines(ctx, subIds, nsFrom, nsTo, 20000);
       const books = [];
       const all = [];
       let unmatched = [];
@@ -889,6 +890,7 @@ const TOOLS = [
           books, payments: listed, payments_not_listed: Math.max(0, (show === 'all' ? all.length : all.filter(p => p.status !== 'in_bank').length) - listed.length),
           money_in_bank_without_a_jobnimbus_payment: { entries: unmatched.length, amount: money(unmatched.reduce((s, x) => s + x.amount, 0)), largest: unmatched.slice(0, 25) },
           ...(hidden.length ? { note_hidden: `${hidden.length} other location(s) share these books and are outside this person's access; their payments are not in the list, so some bank money may look unmatched.` } : {}),
+          ...(merged && merged.length ? { merged_books_included: `Also searched the books merged into these (NetSuite ids ${merged.join(', ')}), where NetSuite still files the merged location's entries; they count for the books they were merged into.` } : {}),
           ...(truncated ? { note_truncated: 'NetSuite returned more entries than could be read; some matches may be missing.' } : {}),
           caution: 'NetSuite is the books, not the bank statement. not_found is NOT proof money is missing: the deposit may not be entered yet, or may carry neither the amount nor the name. Lead with the totals, then the payments to look at (largest first), then the bank money with no JobNimbus payment (often payments recorded in JobNimbus under another job or not at all).',
         },
@@ -999,8 +1001,9 @@ const TOOLS = [
       if ((Date.parse(to) - Date.parse(from)) / 864e5 > 186) throw bad('Ask for at most six months at a time.');
       if (!ctx.netsuite) return { data: { note: 'NetSuite is not connected on the server.' } };
       const { subs } = await subsidiariesFor(ctx, to.slice(0, 7), location_ids);
-      const ids = subs.map(s => Math.floor(num(s.subsidiary_id))).filter(n => n > 0);
-      if (!ids.length) return { data: { rows: [], note: 'No NetSuite books are mapped to these locations for this person.' } };
+      const own = subs.map(s => Math.floor(num(s.subsidiary_id))).filter(n => n > 0);
+      if (!own.length) return { data: { rows: [], note: 'No NetSuite books are mapped to these locations for this person.' } };
+      const { ids } = await withMergedBooks(ctx, own);
       const types = kind === 'income' ? ['Income', 'OthIncome'] : kind === 'all' ? ['Income', 'OthIncome', 'COGS', 'Expense', 'OthExpense'] : ['COGS', 'Expense', 'OthExpense'];
       const like = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9 &.-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
       let where = `WHERE tal.posting = 'T' AND tl.subsidiary IN (${ids.join(',')}) AND a.accttype IN (${types.map(t => `'${t}'`).join(',')}) AND t.trandate >= TO_DATE('${from}', 'YYYY-MM-DD') AND t.trandate <= TO_DATE('${to}', 'YYYY-MM-DD')`;
@@ -1025,7 +1028,7 @@ const TOOLS = [
         rows = got.map(r => ({ account: r.account, kind: r.accttype, amount: money(sign(r)), lines: num(r.n) })).sort((x, y) => Math.abs(y.amount) - Math.abs(x.amount)).slice(0, 80);
       }
       return {
-        data: { from, to, books: subs.map(s => s.subsidiary_name), view: mode, rows, rows_capped: mode === 'lines' ? rows.length >= 100 : false, total: money(rows.reduce((s, r) => s + num(r.amount), 0)) },
+        data: { from, to, books: subs.map(s => s.subsidiary_name), ...(ids.length > own.length ? { merged_books_included: ids.filter(i => !own.includes(i)) } : {}), view: mode, rows, rows_capped: mode === 'lines' ? rows.length >= 100 : false, total: money(rows.reduce((s, r) => s + num(r.amount), 0)) },
         sources: [{ kind: 'definition', label: `Read live from NetSuite: posted lines ${from} to ${to} in this person's books. Income shown positive, costs positive.` }],
       };
     },
@@ -1054,12 +1057,35 @@ async function visibleJob(ctx, jobId) {
 const NS_BASE = 'FROM transactionaccountingline tal JOIN transaction t ON t.id = tal.transaction JOIN account a ON a.id = tal.account JOIN transactionline tl ON tl.transaction = tal.transaction AND tl.id = tal.transactionline';
 const minDay = (a, b) => (a < b ? a : b);
 const localDay = (iso) => new Date(iso).toLocaleDateString('en-CA', { timeZone: 'America/Denver' });
-// Every posting line of the money-in transactions in these books and dates.
+// NetSuite books merged into these (financial_subsidiary_merges: AFF Dallas
+// 395 → One Stop Dallas 460, 2026-11-16). The synced Financials fold them
+// already; a live NetSuite read must ask for both, because NetSuite still
+// files the merged location's entries under its old books.
+// → { ids: [...the books and the ones merged into them], into: Map(id → books it counts for) }
+async function withMergedBooks(ctx, subs) {
+  const base = [...new Set((subs || []).map(n => Math.floor(num(n))).filter(n => n > 0))];
+  const into = new Map(base.map(id => [id, id]));
+  if (!base.length || !ctx.svc) return { ids: base, into };
+  const rows = (await ctx.svc.get(`financial_subsidiary_merges?into_subsidiary_id=in.(${base.join(',')})&select=from_subsidiary_id,into_subsidiary_id`).catch(() => [])) || [];
+  for (const r of rows) {
+    const from = Math.floor(num(r.from_subsidiary_id)), to = Math.floor(num(r.into_subsidiary_id));
+    if (from > 0 && into.has(to) && !into.has(from)) into.set(from, to);
+  }
+  return { ids: [...into.keys()], into };
+}
+
+// Every posting line of the money-in transactions in these books (and the
+// books merged into them) and dates. Each line's `sub` is the books it counts for.
 async function moneyInLines(ctx, subs, from, to, maxRows = 5000) {
+  const books = await withMergedBooks(ctx, subs);
   const types = [...BANK.MONEY_IN].map(t => `'${t}'`).join(',');
-  const q = `SELECT t.id, t.tranid, t.type, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS d, t.memo, tl.memo AS line_memo, BUILTIN.DF(tl.entity) AS entity, a.accountsearchdisplayname AS account, a.accttype, tal.amount, tl.subsidiary AS sub ${NS_BASE} WHERE tal.posting = 'T' AND tl.subsidiary IN (${subs.map(n => Math.floor(num(n))).join(',')}) AND t.type IN (${types}) AND t.trandate >= TO_DATE('${from}', 'YYYY-MM-DD') AND t.trandate <= TO_DATE('${to}', 'YYYY-MM-DD') ORDER BY t.id`;
-  if (ctx.netsuiteAll) return ctx.netsuiteAll(q, maxRows);
-  return { lines: await ctx.netsuite(q), truncated: false };
+  const q = `SELECT t.id, t.tranid, t.type, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS d, t.memo, tl.memo AS line_memo, BUILTIN.DF(tl.entity) AS entity, a.accountsearchdisplayname AS account, a.accttype, tal.amount, tl.subsidiary AS sub ${NS_BASE} WHERE tal.posting = 'T' AND tl.subsidiary IN (${books.ids.join(',')}) AND t.type IN (${types}) AND t.trandate >= TO_DATE('${from}', 'YYYY-MM-DD') AND t.trandate <= TO_DATE('${to}', 'YYYY-MM-DD') ORDER BY t.id`;
+  const got = ctx.netsuiteAll ? await ctx.netsuiteAll(q, maxRows) : { lines: await ctx.netsuite(q), truncated: false };
+  const lines = (got.lines || []).map(l => {
+    const own = Math.floor(num(l.sub));
+    return books.into.has(own) ? { ...l, sub: books.into.get(own) } : l;
+  });
+  return { lines, truncated: !!got.truncated, merged: books.ids.filter(id => books.into.get(id) !== id) };
 }
 
 const BY_NAME = new Map(TOOLS.map(t => [t.name, t]));
