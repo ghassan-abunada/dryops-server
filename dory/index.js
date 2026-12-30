@@ -75,14 +75,45 @@ function userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, token, fetchImpl = fetch
       const total = Number(String(r.headers.get('content-range') || '').split('/')[1]);
       return Number.isFinite(total) ? total : 0;
     },
-    async rpc(fn, args) {
-      return (await req(`rpc/${fn}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args || {}) })).json();
+    // A function that returns rows is cut at PostgREST's 1,000-row limit
+    // without a word: conversion_by_month over 450 locations × 10 months
+    // stopped in July (2026-12-28). A full page means there may be more, so
+    // the next pages are read too (up to 30,000 rows).
+    async rpc(fn, args, maxPages = 30) {
+      const body = JSON.stringify(args || {});
+      const page = async (p) => (await req(`rpc/${fn}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(p ? { Range: `${p * 1000}-${p * 1000 + 999}`, 'Range-Unit': 'items' } : {}) }, body })).json();
+      const first = await page(0);
+      if (!Array.isArray(first) || first.length < 1000) return first;
+      const out = first.slice();
+      for (let p = 1; p < maxPages; p++) {
+        const rows = await page(p);
+        if (!Array.isArray(rows)) break;
+        out.push(...rows);
+        if (rows.length < 1000) break;
+      }
+      return out;
     },
   };
 }
 
 module.exports = function mountDory(app, deps) {
   const { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push, jnGet } = deps;
+  // One call's summary + transcript, read from CallRail on demand (the same
+  // read as GET /wyh/calls/:id/details). The tool checks the asker may see the call.
+  const { callrailApi, callrailAccountsFor, CALLRAIL_ACCOUNT_IDS } = deps;
+  async function callDetails(callrailId) {
+    const { normalizeTranscript, summaryText } = require('../callTranscript');
+    const accounts = callrailAccountsFor ? await callrailAccountsFor(callrailId) : (CALLRAIL_ACCOUNT_IDS || []);
+    for (const fields of ['call_summary,transcription,conversational_transcript', 'call_summary,transcription']) {
+      for (const acct of accounts) {
+        const r = await callrailApi(acct, `calls/${enc(callrailId)}.json?fields=${fields}`);
+        if (r && r.ok && r.json) {
+          return { summary: summaryText(r.json.call_summary), transcript: normalizeTranscript(r.json.conversational_transcript) || normalizeTranscript(r.json.transcription) };
+        }
+      }
+    }
+    return { unavailable: true };
+  }
   const busy = new Set(); // one question at a time per person
   const progress = require('./progress').makeProgress(); // what the question in flight is doing
   const modelCache = new Map();
@@ -245,7 +276,7 @@ module.exports = function mountDory(app, deps) {
 
       const fastSpec = settings.model_fast || process.env.DORY_MODEL_FAST || DEFAULT_FAST;
       const strongSpec = settings.model_strong || process.env.DORY_MODEL_STRONG || DEFAULT_STRONG;
-      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), netsuite: process.env.NETSUITE_ENC_KEY ? netsuiteQuery : null, jnNotes: jnGet ? jnNotes : null, deepAllowed: settings.heavy_roles.includes(actor.role), today: bounds.today };
+      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), netsuite: process.env.NETSUITE_ENC_KEY ? netsuiteQuery : null, jnNotes: jnGet ? jnNotes : null, callDetails: callrailApi ? callDetails : null, deepAllowed: settings.heavy_roles.includes(actor.role), today: bounds.today };
       // One deep analysis per question: checked when Dory first reaches for a deep tool.
       const deepGate = async () => { const g = checkBudget(settings, actor.role, usage, { heavy: true }); return { ok: g.allowed, message: g.message }; };
       const strongForDeep = strongSpec !== fastSpec ? modelFor(strongSpec) : null;

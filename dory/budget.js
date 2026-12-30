@@ -9,11 +9,14 @@
 
 const DEFAULTS = {
   enabled: true,
-  daily_caps: { technician: 30, technician_2: 30, expansion_manager: 100, executive: 200, owner: 200, admin: 200 },
+  // Owner 2026-12-30: "give Dory as many resources and access as safely
+  // possible". Every role gets deep analysis (still only over its own
+  // datasets and locations); December's 115 questions cost $1.80.
+  daily_caps: { technician: 100, technician_2: 100, expansion_manager: 300, executive: 500, owner: 500, admin: 500 },
   monthly_budget_usd: 300,
   alert_pct: 80,
-  heavy_daily_quota: 10,
-  heavy_roles: ['admin', 'owner', 'executive', 'expansion_manager'],
+  heavy_daily_quota: 50,
+  heavy_roles: ['admin', 'owner', 'executive', 'expansion_manager', 'technician', 'technician_2'],
 };
 
 function mergeSettings(row) {
