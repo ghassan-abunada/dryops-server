@@ -12,11 +12,16 @@
 //           a column with its own perm is hidden from people without it
 //
 // Left out on purpose: customer phone numbers and emails, commissions and
-// payroll, bank balances.
+// payroll, bank balances, home addresses.
+// Owner 2026-12-30 ("as much access as safely possible"): calls carry their
+// CallRail id and recording, jobs their city / zip / map point, Google leads
+// the job each became, and visits, team and equipment are new
+// (app repo supabase/add_dory_wider.sql).
 
 const MONEY = ['view_estimates', 'view_collections', 'view_financials'];
 const GOOGLE = ['view_stats', 'view_executive', 'view_call_tracking'];
 const CALLS = ['view_call_tracking', 'view_wash_hands'];
+const VISITS = ['view_jobs', 'manage_schedule', 'view_my_day'];
 
 const LOC = [['location_id', 'text', 'Location id (use location_name to read it)'], ['location_name', 'text', 'Location']];
 
@@ -37,6 +42,8 @@ const DATASETS = [
       ['created_at', 'ts', 'When the job was created in JobNimbus'], ['date_loss', 'date', 'Date of loss'], ['date_start', 'date', 'Work start'], ['date_end', 'date', 'Work end'],
       ['status_changed_at', 'ts', 'When it entered the current status'], ['days_in_status', 'num', 'Days in the current status'],
       ['invoice_total', 'num', 'Approved invoice total, dollars', MONEY], ['invoice_due', 'num', 'Still due on approved invoices, dollars', MONEY], ['last_invoice_date', 'date', 'Latest invoice date', MONEY], ['storage_monthly_price', 'num', 'Supplemental price: monthly storage charge, dollars', MONEY],
+      ['city', 'text', 'City of the job address'], ['state', 'text', 'State of the job address'], ['zip', 'text', 'ZIP code of the job address'],
+      ['latitude', 'num', 'Job latitude (north is larger)'], ['longitude', 'num', 'Job longitude (east is larger)'],
     ],
   },
   {
@@ -107,6 +114,8 @@ const DATASETS = [
       ['caller', 'text', 'Caller name'], ['caller_city', 'text', 'Caller city'], ['caller_state', 'text', 'Caller state'], ['call_summary', 'text', 'CallRail summary of the call'],
       ['has_job', 'bool', 'Linked to a job'], ['job_id', 'text', 'Job id'], ['job_number', 'text', 'Job number'], ['job_type', 'text', 'Job type'], ['job_status', 'text', 'Job status'],
       ['job_stage', 'text', 'Job stage'], ['job_landed', 'bool', 'The linked job landed'], ['job_lead_type', 'text', 'The linked job\'s lead type'],
+      ['callrail_id', 'text', 'CallRail call id: give it to call_transcript, or link https://app.callrail.com/calls/<callrail_id> to listen'],
+      ['has_recording', 'bool', 'CallRail has a recording'], ['recording_seconds', 'num', 'Recording length, seconds'], ['campaign', 'text', 'CallRail campaign'], ['lead_status', 'text', 'CallRail lead status'],
     ],
   },
   {
@@ -142,6 +151,10 @@ const DATASETS = [
       ['lead_type', 'text', 'PHONE_CALL or MESSAGE'], ['lead_category', 'text', 'Google category'], ['service_asked_for', 'text', 'Service the customer picked'],
       ['created_local', 'date', 'When the lead came in (account local time)'], ['charged', 'bool', 'Google marked it charged'], ['paid', 'bool', 'Charged, not credited, not in review'],
       ['charge_status', 'text', 'Google charge status'], ['charged_call_seconds', 'num', 'Length of the charged call, seconds'], ['dispute_status', 'text', 'Dispute status'], ['campaign_name', 'text', 'Campaign'],
+      ['repeat_caller', 'bool', 'The same number reached this ad account in the 30 days before (Google does not charge repeat callers)'],
+      ['job_id', 'text', 'The job this lead became'], ['job_number', 'text', 'Job number'], ['job_name', 'text', 'Job name'], ['job_status', 'text', 'Job status'],
+      ['job_landed', 'bool', 'That job landed'], ['job_lead_type', 'text', 'That job\'s lead type'],
+      ['job_match', 'text', 'How the job was found: linked by hand, its call, its text thread, or same phone (the location\'s job for that number created 1 day before to 14 days after). Empty = no job found'],
     ],
   },
   {
@@ -178,6 +191,43 @@ const DATASETS = [
     columns: [
       ['entry_id', 'text', 'Entry id'], ['review_id', 'text', 'Review id'], ...LOC, ['coach', 'text', 'Who coached'], ['operator', 'text', 'Who was coached'],
       ['feedback', 'text', 'What was said'], ['responded', 'text', 'How they responded'], ['coached_at', 'ts', 'When'],
+    ],
+  },
+  {
+    name: 'visits',
+    perm: VISITS,
+    scope: 'location_id',
+    about: 'One row per scheduled visit (inspection, monitor, demo, closeout, testing, contents visits, other). Use for the schedule, who is booked when, visits per tech, completion, time on site and how fast leads get an inspection.',
+    columns: [
+      ['visit_id', 'text', 'Visit id'], ...LOC, ['visit_type', 'text', 'inspection, monitor, demo, closeout, testing, initial_walk, pack_out, pack_back, adjuster_walk, check_pickup, other…'],
+      ['visit_label', 'text', 'Name typed for an Other visit'], ['scheduled_date', 'date', 'Day of the visit'], ['arrival_window', 'text', 'Arrival window, e.g. 8am–10am'],
+      ['status', 'text', 'scheduled, in_progress, completed or cancelled'], ['crew', 'text', 'Who is assigned, comma separated'], ['crew_count', 'num', 'How many are assigned'],
+      ['completed_at', 'ts', 'When it was marked complete'], ['completed_by', 'text', 'Who marked it complete'], ['completion_pct', 'num', 'Demo completion %'],
+      ['first_arrived_at', 'ts', 'First arrival on site (phone location)'], ['last_left_at', 'ts', 'Last departure'], ['minutes_on_site', 'num', 'Minutes from first arrival to last departure'],
+      ['created_at', 'ts', 'When the visit was booked'],
+      ['job_id', 'text', 'Job id (empty for a visit without a job)'], ['job_number', 'text', 'Job number'], ['job_name', 'text', 'Job name'], ['job_type', 'text', 'Job type'], ['job_status', 'text', 'Job status'], ['sales_rep', 'text', 'Job sales rep'],
+    ],
+  },
+  {
+    name: 'team',
+    perm: null,
+    scope: 'location_id',
+    about: 'One row per person and location they work at: name, tier, role, sales rep or not. Use for who works where, how many techs a location has, who the sales reps are. Admins and executives have no location rows.',
+    columns: [
+      ['person_id', 'text', 'Person id'], ['person', 'text', 'Name'], ['tier', 'text', 'Access tier: admin, owner, executive, expansion_manager, technician, technician_2'],
+      ['role', 'text', 'Role name (Project Manager, custom roles…)'], ...LOC, ['is_sales_rep', 'bool', 'A sales rep at this location'],
+      ['on_jobnimbus', 'bool', 'Linked to a JobNimbus user'], ['joined_at', 'ts', 'When they joined DryOps'],
+    ],
+  },
+  {
+    name: 'equipment',
+    perm: 'view_jobs',
+    scope: 'location_id',
+    about: 'One row per drying equipment line on a job room (air movers, dehumidifiers, air scrubbers…). Use for what is on site now, days on site, and equipment per job or location.',
+    columns: [
+      ['equipment_id', 'text', 'Equipment line id'], ...LOC, ['equipment_type', 'text', 'Type'], ['label', 'text', 'Label / model'], ['qty', 'num', 'Units on the line'],
+      ['placed_on', 'date', 'Placed'], ['removed_on', 'date', 'Picked up (empty = still on site)'], ['on_site_now', 'bool', 'Not picked up yet'], ['days_on_site', 'num', 'Days placed to pickup (to today if still there)'],
+      ['room', 'text', 'Room'], ['job_id', 'text', 'Job id'], ['job_number', 'text', 'Job number'], ['job_name', 'text', 'Job name'], ['job_status', 'text', 'Job status'],
     ],
   },
 ];

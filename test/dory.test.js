@@ -91,6 +91,8 @@ const EXPECT = {
   profit_and_loss: ['admin', 'owner', 'executive', 'expansion_manager'],
   card_spend: ['admin', 'owner', 'executive', 'expansion_manager'],
   count_calls: ['admin', 'executive', 'expansion_manager'],
+  find_calls: ['admin', 'executive', 'expansion_manager'],
+  call_transcript: ['admin', 'executive', 'expansion_manager'],
   google_paid_leads: ['admin', 'owner', 'executive', 'expansion_manager'],
   google_jobs_landed: ['admin', 'owner', 'executive', 'expansion_manager'],
   google_profiles: ['admin', 'owner', 'executive', 'expansion_manager'],
@@ -376,9 +378,9 @@ test('query: an admin gets no location filter; an owner with no locations gets n
 
 test('query: detail rows are capped and a moment prints in local time', () => {
   const q = buildQuery(actorOf('admin'), { dataset: 'calls', select: ['location_name', 'started_at', 'caller'], order_by: [{ by: 'started_at', dir: 'desc' }], limit: 9999 });
-  assert.strictEqual(q.limit, 200);
+  assert.strictEqual(q.limit, 500);
   assert.ok(q.sql.includes('to_char(("started_at" at time zone \'America/Denver\'), \'YYYY-MM-DD HH24:MI\') as "started_at"'));
-  assert.ok(q.sql.endsWith('limit 201'));
+  assert.ok(q.sql.endsWith('limit 501'));
 });
 
 test('query: nothing the model types is ever run as SQL', () => {
@@ -401,7 +403,7 @@ test('query: nothing the model types is ever run as SQL', () => {
 
 test('query: permissions hide datasets and money columns', () => {
   const tech = actorOf('technician');
-  assert.deepStrictEqual(catalogFor(tech).map(d => d.dataset), ['jobs', 'status_changes']);
+  assert.deepStrictEqual(catalogFor(tech).map(d => d.dataset), ['jobs', 'status_changes', 'visits', 'team', 'equipment']);
   assert.ok(!catalogFor(tech)[0].columns.some(c => c.startsWith('invoice_total')));
   assert.throws(() => buildQuery(tech, { dataset: 'jobs', select: ['invoice_due'] }), /Unknown column/);
   assert.throws(() => buildQuery(tech, { dataset: 'payments', measures: [{ fn: 'count' }] }), /NO_ACCESS/);
@@ -497,19 +499,21 @@ test('job_notes reads people\'s notes for a visible job only; netsuite_transacti
 // ── Budget ───────────────────────────────────────────────────────────────────
 test('daily cap, monthly budget and heavy-task rules', () => {
   const s = mergeSettings(null);
-  assert.strictEqual(checkBudget(s, 'technician', { questionsToday: 29, monthSpendUsd: 0 }).allowed, true);
-  const capped = checkBudget(s, 'technician', { questionsToday: 30, monthSpendUsd: 0 });
+  assert.strictEqual(checkBudget(s, 'technician', { questionsToday: 99, monthSpendUsd: 0 }).allowed, true);
+  const capped = checkBudget(s, 'technician', { questionsToday: 100, monthSpendUsd: 0 });
   assert.strictEqual(capped.allowed, false); assert.strictEqual(capped.reason, 'daily_cap');
-  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 30, monthSpendUsd: 0 }).allowed, true);
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 100, monthSpendUsd: 0 }).allowed, true);
   assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 1, monthSpendUsd: 240 }).alert, true);
   const over = checkBudget(s, 'owner', { questionsToday: 1, monthSpendUsd: 300 });
   assert.strictEqual(over.allowed, true); assert.strictEqual(over.tier, 'cheap_only');
-  assert.strictEqual(checkBudget(s, 'technician', { questionsToday: 0 }, { heavy: true }).reason, 'heavy_role');
-  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 9 }, { heavy: true }).allowed, true);
-  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 10 }, { heavy: true }).reason, 'heavy_quota');
+  // Every role gets deep analysis now (owner 2026-12-30); a settings row can still narrow it.
+  assert.strictEqual(checkBudget(s, 'technician', { questionsToday: 0 }, { heavy: true }).allowed, true);
+  assert.strictEqual(checkBudget(mergeSettings({ heavy_roles: ['admin'] }), 'technician', { questionsToday: 0 }, { heavy: true }).reason, 'heavy_role');
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 49 }, { heavy: true }).allowed, true);
+  assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 50 }, { heavy: true }).reason, 'heavy_quota');
   assert.strictEqual(checkBudget(s, 'owner', { questionsToday: 0, heavyToday: 0, monthSpendUsd: 301 }, { heavy: true }).reason, 'budget');
   assert.strictEqual(checkBudget(mergeSettings({ enabled: false }), 'admin', {}).reason, 'off');
-  assert.strictEqual(mergeSettings({ daily_caps: { technician: 5 } }).daily_caps.owner, 200);
+  assert.strictEqual(mergeSettings({ daily_caps: { technician: 5 } }).daily_caps.owner, 500);
 });
 
 test('cost: fresh, cached and output tokens priced separately; unknown models err high', () => {
@@ -861,4 +865,56 @@ test('google_profiles: defaults to the last 7 days, and an empty scope asks for 
   const all = fakeDb();
   await runTool(ctxFor(actorOf('admin'), fakeDb(), all), 'google_profiles', {});
   assert.match(all.calls.find(c => c.startsWith('rpc:dory_google_profiles')), /"p_location_ids":null/);
+});
+
+
+// ── Wider access (owner 2026-12-30) ──────────────────────────────────────────
+const { userDb } = require('../dory');
+
+test('rpc reads every page of a function that returns more than 1,000 rows', async () => {
+  const total = 2345, seen = [];
+  const fetchImpl = async (url, init) => {
+    const range = init.headers.Range;
+    seen.push(range || 'none');
+    const [a] = range ? range.split('-').map(Number) : [0];
+    const n = Math.max(0, Math.min(1000, total - a));
+    return new Response(JSON.stringify(Array.from({ length: n }, (_, i) => ({ i: a + i }))), { status: 200 });
+  };
+  const db = userDb({ SUPABASE_URL: 'https://x', SUPABASE_SERVICE_KEY: 'k' }, 't', fetchImpl);
+  const rows = await db.rpc('exec_monthly_trends', { p_start: '2026-03-01' });
+  assert.strictEqual(rows.length, total);
+  assert.deepStrictEqual(seen, ['none', '1000-1999', '2000-2999']);
+  const small = userDb({ SUPABASE_URL: 'https://x', SUPABASE_SERVICE_KEY: 'k' }, 't', async () => new Response('{"ok":1}', { status: 200 }));
+  assert.deepStrictEqual(await small.rpc('one'), { ok: 1 });
+});
+
+test('find_calls: scoped to the asker, phone searched but never returned, CallRail link', async () => {
+  const asked = [];
+  const ctx = {
+    actor: actorOf('expansion_manager'), today: '2026-12-30',
+    db: {
+      get: async (q) => {
+        asked.push(q);
+        if (q.startsWith('locations?')) return [{ id: LOC_A, name: 'A1 Dallas' }];
+        if (q.startsWith('jobs?')) return [];
+        return [{ callrail_id: 'CAL0123456789abcdef', location_id: LOC_A, start_time: '2026-12-30T17:00:00Z', direction: 'inbound', duration: 90, answered: true, voicemail: false, customer_name: 'TRISH LACHELL', recording_url: 'https://r', job_id: null }];
+      },
+    },
+  };
+  const out = await runTool(ctx, 'find_calls', { caller: 'Trish', phone: '(682) 497-6320' });
+  assert.strictEqual(out.ok, true);
+  const q = asked.find(x => x.startsWith('calls?'));
+  assert.ok(q.includes(`location_id=in.("${LOC_A}")`), 'held to their locations');
+  assert.ok(q.includes('customer_phone_norm=eq.6824976320'));
+  assert.ok(!/customer_phone/.test(q.split('&')[0]), 'the phone is not selected');
+  const data = JSON.parse(out.result);
+  assert.strictEqual(data.calls[0].listen_url, 'https://app.callrail.com/calls/CAL0123456789abcdef');
+  assert.strictEqual(data.calls[0].has_recording, true);
+});
+
+test('call_transcript refuses a call outside the asker\'s locations', async () => {
+  const ctx = { actor: actorOf('expansion_manager'), db: { get: async () => [{ callrail_id: 'CAL0123456789abcdef', location_id: LOC_B }] }, callDetails: async () => { throw new Error('must not be read'); } };
+  const out = await runTool(ctx, 'call_transcript', { callrail_id: 'CAL0123456789abcdef' });
+  assert.strictEqual(out.ok, false);
+  assert.match(out.result, /not_found/);
 });

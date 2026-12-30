@@ -7760,7 +7760,7 @@ app.post('/webhooks/jobnimbus/attachments', jnNudge('attachment'));
 // scheduled jobs, even with the app closed (arrivals.js).
 require('./arrivals')(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch });
 
-require('./dory')(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push: pushSender, jnGet: jnGetJson });
+require('./dory')(app, { SUPABASE_URL, SUPABASE_SERVICE_KEY, requireAuth, sbGet, sbInsert, sbPatch, push: pushSender, jnGet: jnGetJson, callrailApi, callrailAccountsFor, CALLRAIL_ACCOUNT_IDS });
 
 app.listen(PORT, () => {
   console.log(`\n✓ A1 Drying Log running at http://localhost:${PORT}\n`);

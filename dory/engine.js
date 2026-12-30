@@ -10,11 +10,11 @@
 const { toolsFor, runTool, isDeepTool } = require('./tools');
 const { stepsLine } = require('./progress');
 
-const MAX_ROUNDS = 8;
-const DEEP_EXTRA_ROUNDS = 4; // a deep analysis may need more lookups before it can answer
+const MAX_ROUNDS = 12;
+const DEEP_EXTRA_ROUNDS = 8; // a deep analysis may need more lookups before it can answer
 const LAST_ROUND_NOTE = '\n\nYou have used all your lookups for this question. Answer now from what you already have: give the figures you found, and say plainly what you could not check.';
 const EMPTY_REPLY_NOTE = '\n\nYour last reply was empty. Write the answer for the person now, in plain words, from the lookups above. If something could not be read, say so.';
-const MAX_PARALLEL_CALLS = 6;
+const MAX_PARALLEL_CALLS = 8;
 const FALLBACK = "I couldn't finish that one. Try asking it a little more narrowly.";
 
 function addUsage(total, u) {
@@ -37,7 +37,7 @@ function dedupeSources(list) {
 // the question runs on `strongModel` and counts as one deep analysis. Refused
 // → those calls answer with the reason and the question stays a normal one.
 // `onStep(text)` is told, in plain words, what is happening (dory/progress.js); the app shows it.
-async function answer({ model, strongModel, deepGate, system, systemPrefixChars = 0, history, ctx, maxRounds = MAX_ROUNDS, maxTokens = 1500, onStep }) {
+async function answer({ model, strongModel, deepGate, system, systemPrefixChars = 0, history, ctx, maxRounds = MAX_ROUNDS, maxTokens = 2500, onStep }) {
   const say = (text) => { if (onStep && text) { try { onStep(text); } catch { /* showing progress must never break an answer */ } } };
   const names = new Map(); // job id → name, from what earlier lookups found
   const tools = toolsFor(ctx.actor, { deep: ctx.deepAllowed !== false });
@@ -58,7 +58,7 @@ async function answer({ model, strongModel, deepGate, system, systemPrefixChars 
     // On the last round the tools are withheld so the model must answer.
     const last = round === rounds() - 1;
     say(round === 0 ? 'Reading your question' : 'Working out the answer');
-    const ask = (m, extra) => m.chat({ system: system + (last ? LAST_ROUND_NOTE : '') + (extra || ''), systemPrefixChars, messages, tools: last ? [] : tools, maxTokens: deep ? Math.max(maxTokens, 2500) : maxTokens });
+    const ask = (m, extra) => m.chat({ system: system + (last ? LAST_ROUND_NOTE : '') + (extra || ''), systemPrefixChars, messages, tools: last ? [] : tools, maxTokens: deep ? Math.max(maxTokens, 4000) : maxTokens });
     let r = await ask(active);
     addUsage(usage, r.usage); addUsage(usageBy[tier], r.usage);
     // An empty reply (no words, no lookups) is asked for once more, on the stronger model when there is one.

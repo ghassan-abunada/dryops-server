@@ -32,6 +32,7 @@ const DATASET = {
   jobs: 'jobs', status_changes: 'job status changes', invoices: 'invoices', payments: 'payments', collections: 'collections',
   calls: 'calls', text_threads: 'text threads', text_messages: 'text messages', google_leads: 'Google leads',
   google_ad_cost: 'Google ad cost', wyh_reviews: 'Wash Your Hands reviews', coaching: 'coaching',
+  visits: 'visits', team: 'the team', equipment: 'equipment',
 };
 
 // One lookup in plain words. `names` maps a job id to its name when an earlier step found it.
@@ -54,6 +55,8 @@ function stepLabel(name, args, names) {
     case 'cash_flow': return `Adding up cash in and out${range(a.from_month, a.to_month, month)}${places(a)}`;
     case 'card_spend': return `Reading card charges${a.cardholder ? ` for ${String(a.cardholder).slice(0, 30)}` : ''}${month(a.month) ? `, ${month(a.month)}` : ''}`;
     case 'count_calls': return `Counting calls${range(a.from, a.to)}${places(a)}`;
+    case 'find_calls': return `Finding calls${a.caller ? ` from ${String(a.caller).slice(0, 40)}` : ''}${range(a.from, a.to)}${places(a)}`;
+    case 'call_transcript': return 'Reading the call transcript from CallRail';
     case 'google_paid_leads': return `Adding up paid Google leads and what they cost${range(a.from, a.to)}`;
     case 'google_jobs_landed': return `Counting jobs landed from Google${a.period ? `, by ${words(a.period)}` : ''}`;
     case 'google_profiles': return `Reading Google profiles: reviews, rating and top of page${range(a.from, a.to)}${places(a)}`;

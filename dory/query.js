@@ -14,9 +14,9 @@
 const { BY_NAME, DATASETS } = require('./datasets');
 const { can, scopeFor } = require('./actor');
 
-const MAX_DETAIL_ROWS = 200;
-const MAX_GROUP_ROWS = 500;
-const MAX_SELECT = 14;
+const MAX_DETAIL_ROWS = 500;
+const MAX_GROUP_ROWS = 1000;
+const MAX_SELECT = 20;
 const MAX_GROUP_BY = 3;
 const MAX_MEASURES = 8;
 const MAX_FILTERS = 12;
