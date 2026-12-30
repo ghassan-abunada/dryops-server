@@ -35,31 +35,68 @@ function buttonRows(buttons) {
   return rows;
 }
 
-async function sendTelegram(cfg, msg) {
+// Telegram / Slack calls are retried: a lead alert used to be lost to one
+// slow handshake (Railway → api.telegram.org, "fetch failed" after Node's
+// 250 ms happy-eyeballs switch to IPv6, which has no route out). A network
+// error, 429 or 5xx is tried again (3 tries, 1 s then 3 s, Telegram's
+// retry_after honoured up to 10 s); any other answer is final.
+const RETRY_WAITS_MS = [1000, 3000];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// "fetch failed" hides the reason in e.cause (ECONNRESET, ETIMEDOUT, …).
+function netError(e) {
+  const c = e && e.cause;
+  const code = c && (c.code || (c.errors && c.errors[0] && c.errors[0].code));
+  return [e && e.message, code || (c && c.message)].filter(Boolean).join(' · ') || 'network error';
+}
+async function postJson(url, body, { fetchImpl = fetch, waits = RETRY_WAITS_MS, timeoutMs = 15000 } = {}) {
+  let last = null;
+  for (let attempt = 0; ; attempt += 1) {
+    let wait = waits[attempt];
+    try {
+      const r = await fetchImpl(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (r.status !== 429 && r.status < 500) return { res: r, attempts: attempt + 1 };
+      last = { res: r };
+      if (r.status === 429) {
+        const j = await r.clone().json().catch(() => null);
+        const after = Number(j && j.parameters && j.parameters.retry_after);
+        if (after > 0) wait = wait === undefined ? undefined : Math.min(after * 1000, 10000);
+      }
+    } catch (e) {
+      last = { error: netError(e) };
+    }
+    if (wait === undefined) return { ...last, attempts: attempt + 1 };
+    await sleep(wait);
+  }
+}
+
+async function sendTelegram(cfg, msg, opts) {
   const token = clean(cfg.bot_token, 200), chat = clean(cfg.chat_id, 64);
   if (!token || !chat) return { ok: false, error: 'Telegram bot_token / chat_id missing' };
   const text = msg.lines.map((l) => renderLine(l, TG_FMT)).join('\n');
-  const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: chat, text, parse_mode: 'HTML', disable_web_page_preview: true,
-      reply_markup: { inline_keyboard: buttonRows(msg.buttons).map((row) => row.map((b) => ({ text: b.text, url: b.url }))) } }),
-  });
-  const j = await r.json().catch(() => null);
-  return r.ok && j && j.ok ? { ok: true } : { ok: false, error: (j && j.description) || `Telegram ${r.status}` };
+  const out = await postJson(`https://api.telegram.org/bot${token}/sendMessage`, {
+    chat_id: chat, text, parse_mode: 'HTML', disable_web_page_preview: true,
+    reply_markup: { inline_keyboard: buttonRows(msg.buttons).map((row) => row.map((b) => ({ text: b.text, url: b.url }))) },
+  }, opts);
+  const tries = out.attempts > 1 ? ` (after ${out.attempts} tries)` : '';
+  if (!out.res) return { ok: false, error: `${out.error}${tries}` };
+  const j = await out.res.json().catch(() => null);
+  return out.res.ok && j && j.ok ? { ok: true, attempts: out.attempts } : { ok: false, error: `${(j && j.description) || `Telegram ${out.res.status}`}${tries}` };
 }
 
-async function sendSlack(cfg, msg) {
+async function sendSlack(cfg, msg, opts) {
   const url = clean(cfg.webhook_url, 300);
   if (!/^https:\/\/hooks\.slack\.com\//.test(url)) return { ok: false, error: 'Slack webhook_url must start with https://hooks.slack.com/' };
   const text = msg.lines.map((l) => renderLine(l, SLACK_FMT)).join('\n');
-  const r = await fetch(url, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, blocks: [
-      { type: 'section', text: { type: 'mrkdwn', text } },
-      { type: 'actions', elements: msg.buttons.map((b) => ({ type: 'button', text: { type: 'plain_text', text: b.text }, url: b.url })) },
-    ] }),
-  });
-  return r.ok ? { ok: true } : { ok: false, error: `Slack ${r.status} ${(await r.text()).slice(0, 120)}` };
+  const out = await postJson(url, { text, blocks: [
+    { type: 'section', text: { type: 'mrkdwn', text } },
+    { type: 'actions', elements: msg.buttons.map((b) => ({ type: 'button', text: { type: 'plain_text', text: b.text }, url: b.url })) },
+  ] }, opts);
+  const tries = out.attempts > 1 ? ` (after ${out.attempts} tries)` : '';
+  if (!out.res) return { ok: false, error: `${out.error}${tries}` };
+  return out.res.ok ? { ok: true, attempts: out.attempts } : { ok: false, error: `Slack ${out.res.status} ${(await out.res.text()).slice(0, 120)}${tries}` };
 }
 
 async function deliver(channel, msg) {
@@ -116,4 +153,4 @@ async function notifyChannels({ sbGet, events, locationId, msg, log }) {
   return sent;
 }
 
-module.exports = { sendTelegram, sendSlack, deliver, loadChannels, channelLocationIds, notifyChannels, escHtml };
+module.exports = { postJson, netError, sendTelegram, sendSlack, deliver, loadChannels, channelLocationIds, notifyChannels, escHtml };

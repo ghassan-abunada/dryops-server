@@ -50,3 +50,46 @@ test('before the location_ids column exists the lookup falls back to location_id
   assert.deepStrictEqual(rows.map((r) => r.id), ['all', 'loc']);
   assert.strictEqual(asked.length, 2);
 });
+
+// ── Retries (notify.js postJson / sendTelegram) ──────────────────────────────
+const { sendTelegram, netError } = require('../notify');
+const tgMsg = { lines: ['New job'], buttons: [] };
+const tgCfg = { bot_token: '123:abc', chat_id: '-1' };
+const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+const fetchFailed = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect'), { code: 'ECONNRESET' }) });
+
+test('a dropped connection is tried again and the alert goes out', async () => {
+  let n = 0;
+  const fetchImpl = async () => { n += 1; if (n === 1) throw fetchFailed(); return reply(200, { ok: true }); };
+  const r = await sendTelegram(tgCfg, tgMsg, { fetchImpl, waits: [0, 0] });
+  assert.deepStrictEqual(r, { ok: true, attempts: 2 });
+});
+
+test('three network failures give up with the real error code', async () => {
+  let n = 0;
+  const fetchImpl = async () => { n += 1; throw fetchFailed(); };
+  const r = await sendTelegram(tgCfg, tgMsg, { fetchImpl, waits: [0, 0] });
+  assert.strictEqual(n, 3);
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.error, 'fetch failed · ECONNRESET (after 3 tries)');
+});
+
+test('a 400 from Telegram is final (no retry)', async () => {
+  let n = 0;
+  const fetchImpl = async () => { n += 1; return reply(400, { ok: false, description: 'Bad Request: chat not found' }); };
+  const r = await sendTelegram(tgCfg, tgMsg, { fetchImpl, waits: [0, 0] });
+  assert.strictEqual(n, 1);
+  assert.strictEqual(r.error, 'Bad Request: chat not found');
+});
+
+test('a 5xx is retried', async () => {
+  let n = 0;
+  const fetchImpl = async () => { n += 1; return n < 3 ? reply(502, {}) : reply(200, { ok: true }); };
+  const r = await sendTelegram(tgCfg, tgMsg, { fetchImpl, waits: [0, 0] });
+  assert.deepStrictEqual(r, { ok: true, attempts: 3 });
+});
+
+test('netError reads an AggregateError cause (happy eyeballs)', () => {
+  const e = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new AggregateError([Object.assign(new Error('x'), { code: 'ETIMEDOUT' })]), {}) });
+  assert.strictEqual(netError(e), 'fetch failed · ETIMEDOUT');
+});
