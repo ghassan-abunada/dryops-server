@@ -939,3 +939,28 @@ test('call_transcript refuses a call outside the asker\'s locations', async () =
   assert.strictEqual(out.ok, false);
   assert.match(out.result, /not_found/);
 });
+
+
+test('live NetSuite reads include books merged into the location\'s (AFF Dallas 395 → One Stop 460)', async () => {
+  const db = fakeDb({
+    payments: [{ id: 'p1', amount: 26226.67, jn_created: '2026-11-02T18:00:00Z', job_id: '55555555-5555-5555-5555-555555555555', location_id: LOC_A }],
+    jobs: [{ id: '55555555-5555-5555-5555-555555555555', name: 'Mariano Flores (AFF - DAL - MIT)', number: '53239', client_name: 'Mariano Flores (AFF - DAL)' }],
+    locations: [{ id: LOC_A, name: 'One Stop Dallas' }],
+  });
+  const svc = fakeDb({
+    netsuite_subsidiary_map: [{ subsidiary_id: 460, subsidiary_name: 'One Stop restoration of Dallas', location_id: LOC_A }],
+    financial_subsidiary_merges: [{ from_subsidiary_id: 395, into_subsidiary_id: 460 }],
+  });
+  const ctx = ctxFor(actorOf('admin'), db, svc);
+  ctx.today = '2026-12-30';
+  const asked = [];
+  ctx.netsuite = async () => [];
+  ctx.netsuiteAll = async (q) => { asked.push(q); return { lines: [
+    { id: 70, tranid: 'DEP7', type: 'Deposit', d: '2026-11-04', account: '10400 BOA-AFF Dallas', accttype: 'Bank', amount: 26226.67, sub: 395 },
+    { id: 70, tranid: 'DEP7', type: 'Deposit', d: '2026-11-04', entity: 'Mariano Flores', account: 'Undeposited Funds', accttype: 'OthCurrAsset', amount: -26226.67, sub: 395 },
+  ], truncated: false }; };
+  const d = JSON.parse((await runTool(ctx, 'bank_reconciliation', { month: '2026-11', location_ids: [LOC_A] })).result);
+  assert.match(asked[0], /tl\.subsidiary IN \(460,395\)/);
+  assert.deepStrictEqual(d.total.by_status, { in_bank: { payments: 1, amount: 26226.67 } });
+  assert.match(d.merged_books_included, /395/);
+});
