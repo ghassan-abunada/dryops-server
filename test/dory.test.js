@@ -98,6 +98,7 @@ const EXPECT = {
   google_profiles: ['admin', 'owner', 'executive', 'expansion_manager'],
   job_payments: ['admin', 'owner', 'executive', 'expansion_manager'],
   check_payment_in_bank: ['admin', 'owner', 'executive', 'expansion_manager'],
+  bank_reconciliation: ['admin', 'owner', 'executive', 'expansion_manager'],
 };
 
 test('every tool is in the matrix', () => {
@@ -235,27 +236,29 @@ function payCtx(actor, nsRows) {
   return { ctx, queries };
 }
 
-test('check_payment_in_bank: a bank line for the exact amount means it is in the bank', async () => {
-  const { ctx, queries } = payCtx(actorOf('owner'), () => [{ id: 9, tranid: 'DEP12', type: 'Deposit', d: '2026-11-18', account: '1000 Chase Operating', accttype: 'Bank', amount: 22977.65 }]);
+test('check_payment_in_bank: money-in entries only, the payment found on a bank line', async () => {
+  const { ctx, queries } = payCtx(actorOf('owner'), () => [
+    { id: 9, tranid: 'DEP12', type: 'Deposit', d: '2026-11-18', account: '1000 Chase Operating', accttype: 'Bank', amount: 22977.65, sub: 7 },
+    { id: 9, tranid: 'DEP12', type: 'Deposit', d: '2026-11-18', entity: 'Enna Holcomb', account: '1499 Undeposited Funds', accttype: 'OthCurrAsset', amount: -22977.65, sub: 7 },
+  ]);
   const d = JSON.parse((await runTool(ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
   assert.strictEqual(d.payments[0].status, 'in_bank');
-  assert.strictEqual(d.payments[0].bank_lines[0].date, '2026-11-18');
-  assert.match(queries[0], /tl\.subsidiary IN \(7\) AND ABS\(tal\.amount\) = 22977\.65 AND t\.trandate >= TO_DATE\('2026-11-09'/);
-  assert.match(queries[0], /<= TO_DATE\('2026-12-31'/);
+  assert.strictEqual(d.payments[0].entry.date, '2026-11-18');
+  assert.strictEqual(d.payments[0].entry.bank_account, '1000 Chase Operating');
+  assert.match(queries[0], /tl\.subsidiary IN \(7\) AND t\.type IN \('Deposit','CustPymt','CashSale','CustDep'\) AND t\.trandate >= TO_DATE\('2026-11-09'/);
+  assert.match(queries[0], /<= TO_DATE\('2026-12-01'/, 'never past today');
 });
 
-test('check_payment_in_bank: a batched deposit is followed to its bank line; undeposited and missing are told apart', async () => {
-  const batched = payCtx(actorOf('admin'), (q, n) => n === 1
-    ? [{ id: 44, type: 'Deposit', d: '2026-11-20', account: '1499 Undeposited Funds', accttype: 'OthCurrAsset', amount: -22977.65 }]
-    : [{ id: 44, type: 'Deposit', d: '2026-11-20', account: '1000 Chase Operating', accttype: 'Bank', amount: 61200 }]);
-  const b = JSON.parse((await runTool(batched.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
-  assert.strictEqual(b.payments[0].status, 'in_a_bank_deposit_with_other_payments');
-  assert.strictEqual(b.payments[0].deposits[0].amount, 61200);
-  assert.match(batched.queries[1], /t\.id IN \(44\)/);
-  const held = payCtx(actorOf('admin'), () => [{ id: 5, type: 'CustPymt', d: '2026-11-16', account: '1499 Undeposited Funds', accttype: 'OthCurrAsset', amount: 22977.65 }]);
-  assert.strictEqual(JSON.parse((await runTool(held.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result).payments[0].status, 'recorded_in_netsuite_not_deposited');
-  const none = payCtx(actorOf('admin'), () => []);
-  assert.strictEqual(JSON.parse((await runTool(none.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result).payments[0].status, 'not_found_in_netsuite');
+test('check_payment_in_bank: held in Undeposited Funds, or not found with what NetSuite has under the name', async () => {
+  const held = payCtx(actorOf('admin'), () => [{ id: 5, type: 'CustPymt', d: '2026-11-16', entity: 'Enna Holcomb', account: '1499 Undeposited Funds', accttype: 'OthCurrAsset', amount: 22977.65, sub: 7 }]);
+  assert.strictEqual(JSON.parse((await runTool(held.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result).payments[0].status, 'received_not_deposited');
+  const named = payCtx(actorOf('admin'), (q) => (q.includes("LIKE '%HOLCOMB%'")
+    ? [{ id: 77, tranid: 'DEP90', type: 'Deposit', d: '2026-11-19', memo: 'Holcomb ins check', account: '1000 Chase Operating', accttype: 'Bank', amount: 22900 }] : []));
+  const d = JSON.parse((await runTool(named.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
+  assert.strictEqual(d.payments[0].status, 'not_found');
+  assert.strictEqual(d.netsuite_entries_by_customer_name.searched_for, 'HOLCOMB');
+  assert.strictEqual(d.netsuite_entries_by_customer_name.lines[0].amount, 22900);
+  assert.ok(!named.queries.some(q => /FROM customer/.test(q)), 'never reads the customer record (the role cannot)');
 });
 
 test('payment lookups refuse a job outside the asker\'s locations and never query NetSuite for it', async () => {
@@ -265,25 +268,43 @@ test('payment lookups refuse a job outside the asker\'s locations and never quer
   assert.strictEqual(queries.length, 0);
 });
 
-test('check_payment_in_bank: no exact amount → searches NetSuite by the customer surname, and survives one search failing', async () => {
-  assert.strictEqual(surnameOf('Enna Holcomb1 (DAL)'), 'HOLCOMB');
-  assert.strictEqual(surnameOf("O'Brien; DROP TABLE x (MIT)"), 'TABLE');
-  assert.strictEqual(surnameOf(''), null);
-  const { ctx, queries } = payCtx(actorOf('admin'), (q) => {
-    if (q.includes('ABS(tal.amount)')) return [];
-    if (q.includes('FROM customer')) throw new Error('Invalid search');
-    return [{ id: 77, tranid: 'DEP90', type: 'Deposit', d: '2026-11-19', memo: 'Holcomb ins check', account: '1000 Chase Operating', accttype: 'Bank', amount: 22900 }];
+test('bank_reconciliation: a month of payments for the named locations, problems first', async () => {
+  const db = fakeDb({
+    payments: [
+      { id: 'p1', amount: 8041.23, jn_created: '2026-11-04T18:00:00Z', job_id: '33333333-3333-3333-3333-333333333333', location_id: LOC_A },
+      { id: 'p2', amount: 2000, jn_created: '2026-11-03T18:00:00Z', job_id: '44444444-4444-4444-4444-444444444444', location_id: LOC_A },
+    ],
+    jobs: [{ id: '33333333-3333-3333-3333-333333333333', name: 'Katie Earle (BOS-MIT)', number: '35980', client_name: 'Katie Earle' }, { id: '44444444-4444-4444-4444-444444444444', name: 'Matt Hersh (BOS-REB)', number: '64788', client_name: 'Matt Hersh' }],
+    locations: [{ id: LOC_A, name: 'Patriot Boston' }],
   });
-  const d = JSON.parse((await runTool(ctx, 'check_payment_in_bank', { job_id: LOC_A })).result);
-  assert.strictEqual(d.payments[0].status, 'not_found_in_netsuite');
-  const n = d.netsuite_entries_by_customer_name;
-  assert.strictEqual(n.searched_for, 'HOLCOMB');
-  assert.deepStrictEqual(n.could_not_search, ['customer']);
-  assert.strictEqual(n.lines[0].amount, 22900);
-  assert.strictEqual(n.from, '2026-10-17');
-  assert.ok(queries.some(q => q.includes("LIKE '%HOLCOMB%'")));
-  const none = payCtx(actorOf('admin'), () => []);
-  assert.match(JSON.parse((await runTool(none.ctx, 'check_payment_in_bank', { job_id: LOC_A })).result).netsuite_entries_by_customer_name.note, /no entry mentioning HOLCOMB/);
+  const svc = fakeDb({ netsuite_subsidiary_map: [{ subsidiary_id: 12, subsidiary_name: 'Patriot Restoration of Boston', location_id: LOC_A }] });
+  const ctx = ctxFor(actorOf('owner'), db, svc);
+  ctx.today = '2026-12-30';
+  const asked = [];
+  ctx.netsuite = async () => [];
+  ctx.netsuiteAll = async (q) => { asked.push(q); return { lines: [
+    { id: 7, tranid: 'CS67511', type: 'CashSale', d: '2026-11-06', entity: 'Katie Earle', account: '10215 BOA', accttype: 'Bank', amount: 8041.23, sub: 12 },
+    { id: 8, tranid: 'DEP5', type: 'Deposit', d: '2026-11-20', account: '10215 BOA', accttype: 'Bank', amount: 450, sub: 12 },
+  ], truncated: false }; };
+  const out = await runTool(ctx, 'bank_reconciliation', { month: '2026-11', location_ids: [LOC_A] });
+  assert.strictEqual(out.ok, true, out.result);
+  const d = JSON.parse(out.result);
+  assert.deepStrictEqual(d.period, { from: '2026-11-01', to: '2026-11-30' });
+  assert.deepStrictEqual(d.total.by_status, { in_bank: { payments: 1, amount: 8041.23 }, not_found: { payments: 1, amount: 2000 } });
+  assert.strictEqual(d.payments.length, 1, 'only the problem is listed');
+  assert.strictEqual(d.payments[0].customer, 'Matt Hersh');
+  assert.strictEqual(d.money_in_bank_without_a_jobnimbus_payment.amount, 450);
+  assert.ok(db.calls.some(p => p.startsWith('payments?') && p.includes(`location_id=in.("${LOC_A}")`) && p.includes('method_id.neq.-1')));
+  assert.match(asked[0], /tl\.subsidiary IN \(12\)/);
+});
+
+test('bank_reconciliation needs named locations for a company-wide asker and stays inside an owner\'s', async () => {
+  const ctx = ctxFor(actorOf('admin'));
+  ctx.netsuite = async () => []; ctx.netsuiteAll = async () => ({ lines: [], truncated: false });
+  assert.match((await runTool(ctx, 'bank_reconciliation', { month: '2026-11' })).result, /Name the locations/);
+  const own = ctxFor(actorOf('owner'), fakeDb(), fakeDb());
+  own.netsuite = ctx.netsuite; own.netsuiteAll = async () => { throw new Error('must not read NetSuite'); };
+  assert.match((await runTool(own, 'bank_reconciliation', { month: '2026-11', location_ids: [LOC_B] })).result, /None of these locations/);
 });
 
 test('job_payments totals what JobNimbus recorded', async () => {

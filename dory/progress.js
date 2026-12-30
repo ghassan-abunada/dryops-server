@@ -62,6 +62,7 @@ function stepLabel(name, args, names) {
     case 'google_profiles': return `Reading Google profiles: reviews, rating and top of page${range(a.from, a.to)}${places(a)}`;
     case 'job_payments': return `Reading invoices and payments${forJob}`;
     case 'check_payment_in_bank': return `Checking NetSuite for the payment${forJob}`;
+    case 'bank_reconciliation': return `Matching payments to bank deposits in NetSuite${a.month ? `, ${month(a.month) || a.month}` : range(a.from, a.to)}${places(a)}`;
     case 'describe_data': return 'Checking which records can answer this';
     case 'query_data': return `Studying ${DATASET[a.dataset] || 'the records'}${Array.isArray(a.group_by) && a.group_by.length ? `, grouped by ${a.group_by.slice(0, 2).map(g => words(typeof g === 'string' ? g : (g && (g.column || g.field)) || '')).filter(Boolean).join(' and ') || 'group'}` : ''}`;
     case 'job_notes': return `Reading the JobNimbus notes${forJob}`;

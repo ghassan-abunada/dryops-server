@@ -121,18 +121,27 @@ module.exports = function mountDory(app, deps) {
   // Read-only SuiteQL against NetSuite with the credentials the Financials sync
   // uses (netsuiteSync.js). Null when NetSuite is not connected.
   let nsCred = null, nsAt = 0;
-  async function netsuiteQuery(q) {
-    const { supabaseStore, parseKey, decryptSecrets } = require('../netsuiteIntake');
-    const { suiteql } = require('../netsuiteClient');
+  async function nsCredentials() {
     if (!nsCred || Date.now() - nsAt > 10 * 60e3) {
+      const { supabaseStore, parseKey, decryptSecrets } = require('../netsuiteIntake');
       const key = parseKey(process.env.NETSUITE_ENC_KEY);
       const row = key ? await supabaseStore({ url: SUPABASE_URL, serviceKey: SUPABASE_SERVICE_KEY }).get() : null;
       if (!row) throw new Error('NetSuite credentials are not available');
       nsCred = { accountId: row.account_id, secrets: decryptSecrets(row.secrets, key) };
       nsAt = Date.now();
     }
-    const res = await suiteql({ ...nsCred, q, limit: 200 });
+    return nsCred;
+  }
+  async function netsuiteQuery(q) {
+    const { suiteql } = require('../netsuiteClient');
+    const res = await suiteql({ ...(await nsCredentials()), q, limit: 1000 });
     return res.items || [];
+  }
+  // Every page, for the bank reconciliation. → { lines, truncated }
+  async function netsuiteAll(q, maxRows) {
+    const { suiteqlAll } = require('../netsuiteClient');
+    const { items, truncated } = await suiteqlAll({ ...(await nsCredentials()), q, maxRows });
+    return { lines: items, truncated };
   }
 
   // A job's notes, live from JobNimbus: people's notes of the last 12 months, newest first.
@@ -276,7 +285,7 @@ module.exports = function mountDory(app, deps) {
 
       const fastSpec = settings.model_fast || process.env.DORY_MODEL_FAST || DEFAULT_FAST;
       const strongSpec = settings.model_strong || process.env.DORY_MODEL_STRONG || DEFAULT_STRONG;
-      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), netsuite: process.env.NETSUITE_ENC_KEY ? netsuiteQuery : null, jnNotes: jnGet ? jnNotes : null, callDetails: callrailApi ? callDetails : null, deepAllowed: settings.heavy_roles.includes(actor.role), today: bounds.today };
+      const ctx = { actor, db, svc: userDb({ SUPABASE_URL, SUPABASE_SERVICE_KEY }, SUPABASE_SERVICE_KEY), netsuite: process.env.NETSUITE_ENC_KEY ? netsuiteQuery : null, netsuiteAll: process.env.NETSUITE_ENC_KEY ? netsuiteAll : null, jnNotes: jnGet ? jnNotes : null, callDetails: callrailApi ? callDetails : null, deepAllowed: settings.heavy_roles.includes(actor.role), today: bounds.today };
       // One deep analysis per question: checked when Dory first reaches for a deep tool.
       const deepGate = async () => { const g = checkBudget(settings, actor.role, usage, { heavy: true }); return { ok: g.allowed, message: g.message }; };
       const strongForDeep = strongSpec !== fastSpec ? modelFor(strongSpec) : null;
