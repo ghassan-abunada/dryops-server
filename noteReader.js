@@ -42,8 +42,9 @@ function plainNote(s) {
     .replace(/\s+/g, ' ').trim();
 }
 const hiddenAuthor = (n) => { const s = String(n || '').trim(); return !s || s === 'None' || s.startsWith('Automation'); };
+// Archived notes count: JobNimbus archives a finished job's notes in bulk and still shows them.
 function isHuman(a) {
-  return a.is_active !== false && !a.is_archived
+  return a.is_active !== false
     && !SYSTEM_TYPES.has(a.record_type_name) && !hiddenAuthor(a.created_by_name)
     && plainNote(a.note).length > 0;
 }
