@@ -22,6 +22,11 @@ test('cityOf keeps only the last two address parts', () => {
   assert.strictEqual(cityOf(null), null);
 });
 
+test('archived notes are read (JobNimbus archives a finished job in bulk), deleted ones are not', () => {
+  const acts = [act('arch', 1, 'archived note', { is_archived: true }), act('gone', 1, 'deleted note', { is_active: false })];
+  assert.deepStrictEqual(buildJobInputs([job], acts, OPTS)[0].payload.notes.map((n) => n.text), ['archived note']);
+});
+
 test('payload: newest first, clipped to notesPerJob/noteChars, system rows and html dropped', () => {
   const acts = [
     act('old', 10, 'oldest note that should be cut by notesPerJob'),

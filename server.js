@@ -3154,7 +3154,7 @@ async function jnNotesForJob(jobJnId) {
     const data = await r.json();
     const page = data?.activity ?? data?.results ?? [];
     for (const a of page) {
-      if (a.is_active === false || a.is_archived) continue;
+      if (a.is_active === false) continue; // archived notes count: JN archives a finished job's in bulk
       if (NOTES_HIDDEN_TYPES.has(a.record_type_name) || notesHiddenAuthor(a.created_by_name)) continue;
       activityCount++;
       if (a.record_type_name === 'Note') {
